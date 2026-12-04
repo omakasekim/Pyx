@@ -68,7 +68,7 @@ Pyx provides two operational modes to fit both CI staging pipelines and high-thr
 | `NON_CONCURRENT_INDEX` | `CREATE [UNIQUE] INDEX` without `CONCURRENTLY` | `ERROR` | `54000` | Use `CREATE [UNIQUE] INDEX CONCURRENTLY` |
 | `NON_CONCURRENT_DROP_INDEX` | `DROP INDEX` without `CONCURRENTLY` | `WARNING` | `54000` | Use `DROP INDEX CONCURRENTLY` |
 | `VACUUM_FULL` | `VACUUM FULL` and `VACUUM (FULL ...)` | `ERROR` | `55P03` | Use standard `VACUUM` or `pg_repack` |
-| `UNQUALIFIED_BULK_MUTATION` | `UPDATE`/`DELETE` (including aliases, `ONLY`, writable CTEs) with missing or tautological `WHERE` (`TRUE`, `1=1`, `'a'='a'`, `... OR 1=1`) | `ERROR` | `54000` | Supply a selective row-filtering `WHERE` predicate |
+| `UNQUALIFIED_BULK_MUTATION` | `UPDATE`/`DELETE` (including aliases, `ONLY`, writable CTEs, `EXPLAIN ANALYZE` and `PREPARE ... AS` wrappers) with missing or tautological `WHERE` (`TRUE`, `1=1`, `'a'='a'`, `... OR 1=1`) | `ERROR` | `54000` | Supply a selective row-filtering `WHERE` predicate |
 | `DROP_DATABASE_OR_SCHEMA` | `DROP DATABASE`, `DROP SCHEMA ... CASCADE` | `PANIC` (wire `ERROR`) | `42501` | Execute via controlled administrative runbooks |
 
 ## Quickstart
