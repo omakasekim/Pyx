@@ -346,8 +346,14 @@ func (g *Gatekeeper) inspectStatement(stmt Statement, session *SessionState) []H
 		}, stmt)
 	}
 
+	// Unwrap EXPLAIN ANALYZE and PREPARE ... AS, whose wrapped statement is executed
+	// (immediately or by a later EXECUTE) and must be inspected like a bare statement.
+	mainTokens, executes := unwrapExecutedStatement(tokens)
+	if !executes || len(mainTokens) == 0 {
+		return hazards
+	}
+
 	// Unwrap leading WITH [RECURSIVE] CTEs while also inspecting writable CTE bodies.
-	mainTokens := tokens
 	if mainTokens[0].Kind == TokWord && mainTokens[0].Upper == "WITH" {
 		rest, cteBodies := splitLeadingCTEs(mainTokens)
 		for _, body := range cteBodies {
@@ -385,6 +391,50 @@ func (g *Gatekeeper) inspectStatement(stmt Statement, session *SessionState) []H
 	}
 
 	return hazards
+}
+
+// unwrapExecutedStatement strips EXPLAIN and PREPARE prefixes and returns the statement
+// PostgreSQL will execute, if any. EXPLAIN ANALYZE runs its statement; plain EXPLAIN only
+// plans it, so executes is false. PREPARE name [(types)] AS stmt stores stmt for EXECUTE.
+// Any other statement is returned unchanged with executes set to true.
+func unwrapExecutedStatement(tokens []Token) (inner []Token, executes bool) {
+	for len(tokens) > 0 {
+		switch {
+		case isWord(tokens[0], "EXPLAIN"):
+			i := 1
+			analyze := false
+			if i < len(tokens) && tokens[i].Kind == TokLParen {
+				end := skipBalancedParens(tokens, i)
+				if end-1 > i+1 {
+					opts := tokens[i+1 : end-1]
+					analyze = optionEnabled(opts, "ANALYZE") || optionEnabled(opts, "ANALYSE")
+				}
+				i = end
+			} else {
+				for i < len(tokens) && (isWord(tokens[i], "ANALYZE") || isWord(tokens[i], "ANALYSE") || isWord(tokens[i], "VERBOSE")) {
+					if !isWord(tokens[i], "VERBOSE") {
+						analyze = true
+					}
+					i++
+				}
+			}
+			if !analyze {
+				return nil, false
+			}
+			tokens = tokens[i:]
+
+		case isWord(tokens[0], "PREPARE"):
+			asIdx := findTopLevelWord(tokens, 1, "AS")
+			if asIdx < 0 {
+				return nil, false
+			}
+			tokens = tokens[asIdx+1:]
+
+		default:
+			return tokens, true
+		}
+	}
+	return nil, false
 }
 
 func (g *Gatekeeper) checkLockTimeout(session *SessionState, opName, table string, stmt Statement, out *[]Hazard) {
