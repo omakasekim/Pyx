@@ -207,6 +207,9 @@ func dialAndHandshake(t *testing.T, proxyAddr string, params map[string]string) 
 	if err != nil {
 		t.Fatalf("failed to connect to proxy: %v", err)
 	}
+	if params == nil {
+		params = map[string]string{"user": "pyx_test"}
+	}
 	if _, err := protocol.BuildStartupPacket(params).WriteTo(client); err != nil {
 		client.Close()
 		t.Fatalf("failed to write startup packet: %v", err)

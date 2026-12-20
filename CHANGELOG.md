@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- Strict startup validation (`pkg/protocol/startup_audit.go`). Startup packets with duplicate keys, a missing or empty `user`, a `user` or `database` over 63 bytes (PostgreSQL would cut it), control characters, trailing bytes or a missing terminator are refused with SQLSTATE `08P01` before anything reaches the backend.
+- Until the backend sends `AuthenticationOk`, only authentication replies and `Terminate` are forwarded. Anything else, `FunctionCall` included, is refused with SQLSTATE `28000`.
+
+### Changed
+- A client that sends queries ahead of `AuthenticationOk` to save a round trip is now refused.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

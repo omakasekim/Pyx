@@ -36,6 +36,11 @@ Pyx는 순수 Go 표준 라이브러리만으로 PostgreSQL 3.0 프론트엔드/
 PostgreSQL 데이터베이스 인스턴스 (:5432)
 ```
 
+## 로그인 검사 (0.3.0)
+
+- 중복 키, 빈 `user`, 63바이트를 넘는 `user`·`database`, 이름의 제어 문자, 잘못된 형식의 시작 패킷은 백엔드로 보내지 않고 SQLSTATE `08P01`로 거부합니다.
+- 백엔드가 `AuthenticationOk`를 보내기 전에는 인증 응답과 `Terminate`만 전달하고, 나머지는 SQLSTATE `28000`으로 거부합니다.
+
 ## 듀얼 운영 프로시저
 
 ### 1. 엄격 차단 모드 (`--mode strict`)

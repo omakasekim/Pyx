@@ -71,6 +71,13 @@ Pyx provides two operational modes to fit both CI staging pipelines and high-thr
 | `UNQUALIFIED_BULK_MUTATION` | `UPDATE`/`DELETE` (including aliases, `ONLY`, writable CTEs) with missing or tautological `WHERE` (`TRUE`, `1=1`, `'a'='a'`, `... OR 1=1`) | `ERROR` | `54000` | Supply a selective row-filtering `WHERE` predicate |
 | `DROP_DATABASE_OR_SCHEMA` | `DROP DATABASE`, `DROP SCHEMA ... CASCADE` | `PANIC` (wire `ERROR`) | `42501` | Execute via controlled administrative runbooks |
 
+## Login Checks
+
+Both modes refuse ambiguous logins, so the name Pyx logs is the name PostgreSQL uses:
+
+- Startup packets with duplicate keys, no `user`, a `user` or `database` over 63 bytes, control characters in a name, or malformed framing get SQLSTATE `08P01`. Nothing is sent to the backend.
+- Before the backend sends `AuthenticationOk`, only authentication replies and `Terminate` are forwarded. Other messages get SQLSTATE `28000`.
+
 ## Quickstart
 
 ### Installation

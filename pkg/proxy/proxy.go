@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/omakasekim/Pyx/pkg/gatekeeper"
@@ -275,6 +276,7 @@ type connSession struct {
 	appName    string
 
 	clientWriteMu sync.Mutex
+	authenticated atomic.Bool
 
 	stateMu       sync.Mutex
 	txStatus      byte
@@ -419,7 +421,17 @@ func (s *Server) handleHandshake(clientReader io.Reader, client, backend net.Con
 			}
 		}
 
-		params := protocol.ParseStartupParams(startupPkt)
+		params, strictErr := protocol.ParseStartupParamsStrict(startupPkt)
+		if strictErr != nil {
+			errPkt := protocol.BuildErrorResponse(
+				"FATAL",
+				"08P01",
+				"startup packet rejected by Pyx auth-state validator",
+				strictErr.Error(),
+			)
+			_ = sess.writeClientPackets(client, errPkt)
+			return false, strictErr
+		}
 		sess.user = params["user"]
 		sess.database = params["database"]
 		sess.appName = params["application_name"]
@@ -438,6 +450,12 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 				return nil
 			}
 			return err
+		}
+
+		if pkt.Type == protocol.BackendAuthentication {
+			if code, ok := protocol.ExtractAuthCode(pkt); ok && code == protocol.AuthOk {
+				sess.authenticated.Store(true)
+			}
 		}
 
 		if pkt.Type == protocol.BackendErrorResponse {
@@ -493,6 +511,19 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 				return nil
 			}
 			return err
+		}
+
+		// Until the backend says AuthenticationOk, only authentication replies and
+		// Terminate go through. An allowlist also covers message types added later.
+		if !sess.authenticated.Load() && pkt.Type != protocol.MsgPassword && pkt.Type != protocol.MsgTerminate {
+			errPkt := protocol.BuildErrorResponse(
+				"FATAL",
+				"28000",
+				"message rejected before backend AuthenticationOk",
+				"Pyx forwards only authentication messages until the backend accepts the login",
+			)
+			_ = sess.writeClientPackets(client, errPkt)
+			return errors.New("client sent a non-authentication message prior to AuthenticationOk")
 		}
 
 		switch pkt.Type {
