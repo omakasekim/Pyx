@@ -49,50 +49,45 @@ func LexStatements(sql string) []Statement {
 		return nil
 	}
 
+	// Statements are capped subslices of the token stream (top-level ';' excluded),
+	// so splitting allocates nothing per token.
 	var stmts []Statement
-	var cur []Token
 	parenDepth := 0
-	stmtIndex := 0
+	start := 0
 
-	flush := func() {
-		if len(cur) == 0 {
-			return
+	flush := func(end int) {
+		if end > start {
+			stmts = append(stmts, Statement{
+				Index:  len(stmts) + 1,
+				Line:   tokens[start].Line,
+				Tokens: tokens[start:end:end],
+			})
 		}
-		stmtIndex++
-		stmts = append(stmts, Statement{
-			Index:  stmtIndex,
-			Line:   cur[0].Line,
-			Tokens: cur,
-		})
-		cur = nil
+		start = end + 1
 	}
 
-	for _, tok := range tokens {
+	for i, tok := range tokens {
 		switch tok.Kind {
 		case TokLParen:
 			parenDepth++
-			cur = append(cur, tok)
 		case TokRParen:
 			if parenDepth > 0 {
 				parenDepth--
 			}
-			cur = append(cur, tok)
 		case TokSemi:
 			if parenDepth == 0 {
-				flush()
-			} else {
-				cur = append(cur, tok)
+				flush(i)
 			}
-		default:
-			cur = append(cur, tok)
 		}
 	}
-	flush()
+	flush(len(tokens))
 	return stmts
 }
 
 func lexTokens(sql string) []Token {
-	var tokens []Token
+	// Typical SQL averages well over four bytes per token; presizing avoids
+	// repeated regrowth of the token slice.
+	tokens := make([]Token, 0, len(sql)/4+1)
 	n := len(sql)
 	i := 0
 	line := 1
@@ -101,7 +96,8 @@ func lexTokens(sql string) []Token {
 		ch := sql[i]
 
 		// Whitespace
-		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' {
+		// Vertical tab is whitespace to PostgreSQL's scanner too.
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v' {
 			if ch == '\n' {
 				line++
 			}

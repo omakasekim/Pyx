@@ -477,12 +477,13 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 				sess.txStatus = txStatus
 				switch txStatus {
 				case protocol.TxIdle:
-					sess.sqlSession.InTransaction = false
-					sess.sqlSession.ResetLocal()
+					sess.sqlSession.EndTransaction(true)
 				case protocol.TxInBlock:
 					sess.sqlSession.InTransaction = true
 				case protocol.TxFailed:
 					sess.sqlSession.InTransaction = true
+					// A later COMMIT of this block is a rollback.
+					sess.sqlSession.TxFailed = true
 				}
 			}
 			sess.stateMu.Unlock()

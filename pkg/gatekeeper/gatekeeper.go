@@ -357,7 +357,7 @@ func (g *Gatekeeper) inspectStatement(stmt Statement, session *SessionState) []H
 	if mainTokens[0].Kind == TokWord && mainTokens[0].Upper == "WITH" {
 		rest, cteBodies := splitLeadingCTEs(mainTokens)
 		for _, body := range cteBodies {
-			g.inspectMutation(body, stmt, &hazards)
+			g.inspectCTEBody(body, stmt, &hazards, 0)
 		}
 		if len(rest) == 0 {
 			return hazards
@@ -828,6 +828,22 @@ func (g *Gatekeeper) inspectVacuum(tokens []Token, stmt Statement, out *[]Hazard
 		Detail:      "VACUUM FULL locks the entire table against both reads and writes until rewrites finish. Use pg_repack or incremental vacuum.",
 		Remediation: "Use standard VACUUM or pg_repack for online table compaction.",
 	}, stmt)
+}
+
+// inspectCTEBody inspects a CTE body, which may itself start with a WITH list
+// before its data-modifying statement. depth bounds recursion on hostile nesting.
+func (g *Gatekeeper) inspectCTEBody(body []Token, stmt Statement, out *[]Hazard, depth int) {
+	if depth > 32 {
+		return
+	}
+	if len(body) > 0 && isWord(body[0], "WITH") {
+		rest, inner := splitLeadingCTEs(body)
+		for _, b := range inner {
+			g.inspectCTEBody(b, stmt, out, depth+1)
+		}
+		body = rest
+	}
+	g.inspectMutation(body, stmt, out)
 }
 
 func (g *Gatekeeper) inspectMutation(tokens []Token, stmt Statement, out *[]Hazard) {

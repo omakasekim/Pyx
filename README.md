@@ -71,6 +71,10 @@ Pyx provides two operational modes to fit both CI staging pipelines and high-thr
 | `UNQUALIFIED_BULK_MUTATION` | `UPDATE`/`DELETE` (including aliases, `ONLY`, writable CTEs, `EXPLAIN ANALYZE` and `PREPARE ... AS` wrappers) with missing or tautological `WHERE` (`TRUE`, `1=1`, `'a'='a'`, `... OR 1=1`) | `ERROR` | `54000` | Supply a selective row-filtering `WHERE` predicate |
 | `DROP_DATABASE_OR_SCHEMA` | `DROP DATABASE`, `DROP SCHEMA ... CASCADE` | `PANIC` (wire `ERROR`) | `42501` | Execute via controlled administrative runbooks |
 
+## Transaction-Aware `lock_timeout` Tracking
+
+Pyx follows `lock_timeout` the way PostgreSQL scopes it: `SET LOCAL` lasts until the transaction ends, `ROLLBACK`/`ABORT` undo every `SET` made inside the transaction, `ROLLBACK TO SAVEPOINT` undoes the ones made after the savepoint, and `COMMIT` of an aborted transaction is a rollback. `set_config('lock_timeout', ...)` is tracked the same way.
+
 ## Login Checks
 
 Both modes refuse ambiguous logins, so the name Pyx logs is the name PostgreSQL uses:
@@ -136,6 +140,9 @@ cat migration.sql | ./bin/pyx --inspect-file - --policy policy.json --format jso
 ```bash
 go vet ./...
 go test -v -race -cover ./...
+go test -run '^$' -bench . -benchmem ./pkg/gatekeeper
+go test -run '^$' -fuzz FuzzInspect -fuzztime 60s ./pkg/gatekeeper
+go test -run '^$' -fuzz FuzzReadPacket -fuzztime 30s ./pkg/protocol
 go build ./...
 python3 .github/scripts/repo_guard.py . --strict
 ```

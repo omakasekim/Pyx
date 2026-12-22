@@ -110,12 +110,9 @@ func ReadPacket(r io.Reader) (*Packet, error) {
 		return nil, ErrInvalidPacketLen
 	}
 
-	payloadLen := pktLen - 4
-	payload := make([]byte, payloadLen)
-	if payloadLen > 0 {
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return nil, err
-		}
+	payload, err := readPayload(r, int(pktLen-4))
+	if err != nil {
+		return nil, err
 	}
 
 	return &Packet{
@@ -123,6 +120,43 @@ func ReadPacket(r io.Reader) (*Packet, error) {
 		Length:  pktLen,
 		Payload: payload,
 	}, nil
+}
+
+// payloadChunk bounds how much memory a message header alone can make Pyx
+// allocate. Larger payloads grow as their bytes actually arrive, so a peer
+// that announces 64 MB and stalls costs at most one chunk.
+const payloadChunk = 64 << 10
+
+func readPayload(r io.Reader, n int) ([]byte, error) {
+	if n <= payloadChunk {
+		payload := make([]byte, n)
+		if n > 0 {
+			if _, err := io.ReadFull(r, payload); err != nil {
+				return nil, err
+			}
+		}
+		return payload, nil
+	}
+	payload := make([]byte, 0, payloadChunk)
+	for len(payload) < n {
+		step := n - len(payload)
+		if step > payloadChunk {
+			step = payloadChunk
+		}
+		if cap(payload)-len(payload) < step {
+			grow := cap(payload)
+			if grow > n-cap(payload) {
+				grow = n - cap(payload)
+			}
+			payload = append(payload[:cap(payload)], make([]byte, grow)...)[:len(payload)]
+		}
+		m, err := io.ReadFull(r, payload[len(payload):len(payload)+step])
+		payload = payload[:len(payload)+m]
+		if err != nil {
+			return nil, err
+		}
+	}
+	return payload, nil
 }
 
 // WriteTo implements io.WriterTo, writing the framed packet to w.

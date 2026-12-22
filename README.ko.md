@@ -36,6 +36,10 @@ Pyx는 순수 Go 표준 라이브러리만으로 PostgreSQL 3.0 프론트엔드/
 PostgreSQL 데이터베이스 인스턴스 (:5432)
 ```
 
+## 트랜잭션 단위 `lock_timeout` 추적 (0.4.0)
+
+Pyx는 PostgreSQL과 같은 범위로 `lock_timeout`을 추적합니다. `SET LOCAL`은 트랜잭션이 끝날 때까지 유지되고, `ROLLBACK`/`ABORT`는 트랜잭션 안에서 실행한 모든 `SET`을 되돌리며, `ROLLBACK TO SAVEPOINT`는 세이브포인트 이후의 `SET`만 되돌립니다. 이미 실패한 트랜잭션의 `COMMIT`은 롤백으로 처리합니다. `set_config('lock_timeout', ...)`도 같은 방식으로 추적합니다.
+
 ## 로그인 검사 (0.3.0)
 
 - 중복 키, 빈 `user`, 63바이트를 넘는 `user`·`database`, 이름의 제어 문자, 잘못된 형식의 시작 패킷은 백엔드로 보내지 않고 SQLSTATE `08P01`로 거부합니다.
@@ -85,6 +89,9 @@ go build -o bin/pyx ./cmd/pyx
 ```bash
 go vet ./...
 go test -v -race -cover ./...
+go test -run '^$' -bench . -benchmem ./pkg/gatekeeper
+go test -run '^$' -fuzz FuzzInspect -fuzztime 60s ./pkg/gatekeeper
+go test -run '^$' -fuzz FuzzReadPacket -fuzztime 30s ./pkg/protocol
 python3 .github/scripts/repo_guard.py . --strict
 ```
 

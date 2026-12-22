@@ -13,6 +13,89 @@ type SessionState struct {
 	SessionLockTimeout    time.Duration
 	HasLocalLockTimeout   bool
 	LocalLockTimeout      time.Duration
+
+	// TxFailed marks a transaction block PostgreSQL has aborted (ReadyForQuery 'E').
+	// COMMIT of such a block rolls it back.
+	TxFailed bool
+
+	// txStart holds the lock_timeout settings in force before the current
+	// transaction block; ROLLBACK restores them because PostgreSQL undoes every
+	// SET made inside a rolled-back transaction.
+	txStart *lockTimeoutState
+	// savepoints holds the settings at each open SAVEPOINT, oldest first.
+	savepoints []namedLockTimeoutState
+}
+
+type lockTimeoutState struct {
+	hasSession bool
+	session    time.Duration
+	hasLocal   bool
+	local      time.Duration
+}
+
+type namedLockTimeoutState struct {
+	name  string
+	state lockTimeoutState
+}
+
+func (s *SessionState) captureLockTimeout() lockTimeoutState {
+	return lockTimeoutState{
+		hasSession: s.HasSessionLockTimeout,
+		session:    s.SessionLockTimeout,
+		hasLocal:   s.HasLocalLockTimeout,
+		local:      s.LocalLockTimeout,
+	}
+}
+
+func (s *SessionState) restoreLockTimeout(st lockTimeoutState) {
+	s.HasSessionLockTimeout = st.hasSession
+	s.SessionLockTimeout = st.session
+	s.HasLocalLockTimeout = st.hasLocal
+	s.LocalLockTimeout = st.local
+}
+
+// beginTransaction records the settings a later ROLLBACK must restore.
+func (s *SessionState) beginTransaction() {
+	if s.InTransaction {
+		return // BEGIN inside a block is a no-op in PostgreSQL
+	}
+	s.InTransaction = true
+	s.TxFailed = false
+	st := s.captureLockTimeout()
+	s.txStart = &st
+	s.savepoints = nil
+}
+
+// EndTransaction closes the current transaction block. When committed is false
+// every setting made inside the block is undone, as PostgreSQL does.
+func (s *SessionState) EndTransaction(committed bool) {
+	if s == nil {
+		return
+	}
+	if !committed && s.txStart != nil {
+		s.restoreLockTimeout(*s.txStart)
+	}
+	s.InTransaction = false
+	s.TxFailed = false
+	s.txStart = nil
+	s.savepoints = nil
+	s.ResetLocal()
+}
+
+func savepointName(t Token) string {
+	if t.Kind == TokIdent {
+		return t.Raw
+	}
+	return strings.ToLower(t.Raw)
+}
+
+func (s *SessionState) findSavepoint(name string) int {
+	for i := len(s.savepoints) - 1; i >= 0; i-- {
+		if s.savepoints[i].name == name {
+			return i
+		}
+	}
+	return -1
 }
 
 // NewSessionState initializes a clean PostgreSQL connection session state.
@@ -26,6 +109,11 @@ func (s *SessionState) Clone() *SessionState {
 		return NewSessionState()
 	}
 	cp := *s
+	if s.txStart != nil {
+		st := *s.txStart
+		cp.txStart = &st
+	}
+	cp.savepoints = append([]namedLockTimeoutState(nil), s.savepoints...)
 	return &cp
 }
 
@@ -76,27 +164,71 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 
 	switch first.Upper {
 	case "BEGIN":
-		s.InTransaction = true
+		s.beginTransaction()
 		return
 
 	case "START":
 		if len(tokens) >= 2 && tokens[1].Kind == TokWord && tokens[1].Upper == "TRANSACTION" {
-			s.InTransaction = true
+			s.beginTransaction()
 		}
 		return
 
-	case "COMMIT", "END", "ABORT":
-		s.InTransaction = false
-		s.ResetLocal()
+	case "SAVEPOINT":
+		if s.InTransaction && len(tokens) >= 2 && (tokens[1].Kind == TokWord || tokens[1].Kind == TokIdent) {
+			s.savepoints = append(s.savepoints, namedLockTimeoutState{name: savepointName(tokens[1]), state: s.captureLockTimeout()})
+		}
+		return
+
+	case "RELEASE":
+		// RELEASE [SAVEPOINT] name destroys name and every later savepoint; settings stay.
+		i := 1
+		if i < len(tokens) && isWord(tokens[i], "SAVEPOINT") {
+			i++
+		}
+		if i < len(tokens) {
+			if idx := s.findSavepoint(savepointName(tokens[i])); idx >= 0 {
+				s.savepoints = s.savepoints[:idx]
+			}
+		}
+		return
+
+	case "COMMIT", "END":
+		if len(tokens) >= 2 && isWord(tokens[1], "PREPARED") {
+			return
+		}
+		// COMMIT of an aborted block rolls it back.
+		s.endTransactionStatement(tokens, !s.TxFailed)
+		return
+
+	case "ABORT":
+		s.endTransactionStatement(tokens, false)
 		return
 
 	case "ROLLBACK":
-		// ROLLBACK TO [SAVEPOINT] <name> keeps the transaction open.
-		if len(tokens) >= 2 && tokens[1].Kind == TokWord && tokens[1].Upper == "TO" {
+		i := 1
+		if i < len(tokens) && (isWord(tokens[i], "WORK") || isWord(tokens[i], "TRANSACTION")) {
+			i++
+		}
+		if i < len(tokens) && isWord(tokens[i], "PREPARED") {
 			return
 		}
-		s.InTransaction = false
-		s.ResetLocal()
+		// ROLLBACK TO [SAVEPOINT] name keeps the transaction open and the savepoint,
+		// undoing every setting made after it.
+		if i < len(tokens) && isWord(tokens[i], "TO") {
+			i++
+			if i < len(tokens) && isWord(tokens[i], "SAVEPOINT") {
+				i++
+			}
+			if i < len(tokens) {
+				if idx := s.findSavepoint(savepointName(tokens[i])); idx >= 0 {
+					s.restoreLockTimeout(s.savepoints[idx].state)
+					s.savepoints = s.savepoints[:idx+1]
+					s.TxFailed = false
+				}
+			}
+			return
+		}
+		s.endTransactionStatement(tokens, false)
 		return
 
 	case "RESET":
@@ -118,6 +250,21 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 	case "SELECT":
 		s.applySetConfig(tokens)
 		return
+	}
+}
+
+// endTransactionStatement ends the block and, for COMMIT/ROLLBACK AND CHAIN,
+// opens a new one straight away.
+func (s *SessionState) endTransactionStatement(tokens []Token, committed bool) {
+	chain := false
+	for i := 1; i+1 < len(tokens); i++ {
+		if isWord(tokens[i], "AND") && isWord(tokens[i+1], "CHAIN") {
+			chain = true
+		}
+	}
+	s.EndTransaction(committed)
+	if chain {
+		s.beginTransaction()
 	}
 }
 

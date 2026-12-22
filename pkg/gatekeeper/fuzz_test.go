@@ -1,0 +1,81 @@
+package gatekeeper
+
+import (
+	"strings"
+	"testing"
+)
+
+var fuzzSeeds = []string{
+	"ALTER TABLE users ADD COLUMN phone VARCHAR(20);",
+	"BEGIN; SET LOCAL lock_timeout = '2s'; ALTER TABLE t ADD c int; COMMIT;",
+	"WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a",
+	"DELETE FROM t WHERE 1=1 OR 'a'='a'",
+	"SELECT $tag$ ; DROP DATABASE x $tag$, E'\\' ; ', \"q\"\"x\" /* /* */ */ -- c\n",
+	"EXPLAIN (ANALYZE) PREPARE p AS UPDATE t SET a = $1",
+	"BEGIN; SAVEPOINT s; SET lock_timeout = 5; ROLLBACK TO s; RELEASE s; COMMIT AND CHAIN",
+	"VACUUM (FULL) t; CREATE INDEX i ON t(c); DROP SCHEMA s CASCADE",
+}
+
+// FuzzInspect feeds hostile SQL to the lexer, session tracker and every rule.
+// It checks that nothing panics, that inspection never changes the caller's
+// session, and that whitespace and comments between tokens never change the
+// verdict.
+func FuzzInspect(f *testing.F) {
+	for _, s := range fuzzSeeds {
+		f.Add(s)
+	}
+	gk := New(true)
+	f.Fuzz(func(t *testing.T, sql string) {
+		session := NewSessionState()
+		session.ApplySQL("BEGIN; SAVEPOINT a; SET LOCAL lock_timeout = '1s'")
+		before := session.Clone()
+		hazards := gk.InspectWithSession(sql, session)
+		if session.InTransaction != before.InTransaction ||
+			session.HasLocalLockTimeout != before.HasLocalLockTimeout ||
+			len(session.savepoints) != len(before.savepoints) {
+			t.Fatalf("InspectWithSession mutated caller session")
+		}
+		_ = gk.BuildReport(sql, "fuzz")
+		session.ApplySQL(sql)
+
+		// Re-join the tokens with different separators: the verdict must not move.
+		stmts := LexStatements(sql)
+		if len(stmts) == 0 || strings.ContainsAny(sql, "$'\"") {
+			return // string and identifier tokens do not round-trip through Raw
+		}
+		var b1, b2 strings.Builder
+		for _, st := range stmts {
+			for _, tok := range st.Tokens {
+				b1.WriteString(tok.Raw)
+				b1.WriteString(" ")
+				b2.WriteString(tok.Raw)
+				b2.WriteString("\v/* x */\n")
+			}
+			b1.WriteString(";")
+			b2.WriteString(";")
+		}
+		v1, _ := gk.ShouldBlock(gk.Inspect(b1.String()))
+		v2, _ := gk.ShouldBlock(gk.Inspect(b2.String()))
+		if v1 != v2 {
+			t.Fatalf("verdict changed with separators: %q=%v %q=%v", b1.String(), v1, b2.String(), v2)
+		}
+		_ = hazards
+	})
+}
+
+func BenchmarkInspect(b *testing.B) {
+	gk := New(true)
+	queries := []string{
+		"SELECT id, email FROM users WHERE id = $1",
+		"UPDATE accounts SET balance = balance - $1 WHERE id = $2 AND tenant = 'acme'",
+		"BEGIN; SET LOCAL lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN note text; COMMIT;",
+		"WITH moved AS (DELETE FROM queue WHERE run_at < now() RETURNING *) INSERT INTO done SELECT * FROM moved",
+		strings.Repeat("INSERT INTO events (kind, payload) VALUES ('click', '{\"x\": 1}');\n", 50),
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		for _, q := range queries {
+			_ = gk.InspectWithSession(q, nil)
+		}
+	}
+}

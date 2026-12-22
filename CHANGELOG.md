@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-22
+
+### Fixed
+- `ROLLBACK` undoes every `SET` made inside the transaction, but Pyx kept the rolled-back `lock_timeout`, so `BEGIN; SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE ...` passed even though the DDL ran with no lock timeout. Pyx now restores the pre-transaction setting on `ROLLBACK`, `ABORT` and `ROLLBACK ... AND CHAIN`, tracks `SAVEPOINT`, `ROLLBACK TO [SAVEPOINT]` and `RELEASE [SAVEPOINT]`, and treats `COMMIT` of a block the backend has already aborted (ReadyForQuery `E`) as a rollback. `ROLLBACK WORK TO s`, `ROLLBACK TRANSACTION TO s`, `COMMIT PREPARED` and `ROLLBACK PREPARED` no longer end the tracked transaction.
+- A vertical tab between keywords hid the statement: PostgreSQL's scanner treats `\v` as whitespace, so `DROP\vDATABASE prod` and `DELETE\vFROM users` ran on the server while Pyx saw an operator token. The lexer now treats `\v` as whitespace.
+- A CTE body that starts with its own `WITH` list (`WITH a AS (WITH b AS (SELECT 1) DELETE FROM users RETURNING 1) SELECT 1`) was not inspected. Nested CTE bodies are now unwrapped.
+- A client could make Pyx allocate 64 MB per connection, before authentication, by sending a 5-byte message header that announced a 64 MB body and then stalling. Message bodies now grow in 64 KiB steps as bytes arrive; a truncated 64 MB announcement costs at most 64 KiB.
+
+### Changed
+- `LexStatements` returns statements as capped subslices of one presized token slice instead of copying tokens into per-statement slices. `BenchmarkInspect` (five typical queries, Apple M4) went from 224 KiB and 712 allocations to 53 KiB and 409 allocations per run, and from about 110 µs to about 20 µs. Inspection results are unchanged on the 430-input fuzz corpus.
+
+### Added
+- `FuzzInspect` (no panics, inspection never mutates the caller's session, whitespace and comments between tokens never change the verdict), `FuzzReadPacket`, `FuzzStartupPacket` and `BenchmarkInspect`.
+
 ## [0.3.1] - 2026-12-20
 
 ### Fixed
