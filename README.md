@@ -82,10 +82,16 @@ Pyx follows `lock_timeout` the way PostgreSQL scopes it: `SET LOCAL` lasts until
 
 A simple query with several statements and no `BEGIN` runs as one implicit transaction, and Pyx models it the same way: a `ROLLBACK` or `ABORT` inside it undoes the `SET`s before it (`SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE ...` is flagged), `COMMIT` ends a `SET LOCAL`, and a `BEGIN` later in the message pulls the earlier statements into its block, so a later `ROLLBACK` undoes them too. `--inspect` and `--inspect-file` read their input as one such message.
 
+The extended protocol (`Parse`/`Bind`/`Execute`, as used by pgx, JDBC and libpq pipelines) gets the same treatment: outside `BEGIN`, everything executed up to the next `Sync` is one implicit transaction. A `ROLLBACK` there undoes the `SET`s executed before it, `COMMIT` keeps them, `SET LOCAL` lasts until the `Sync` (so `SET LOCAL lock_timeout = '2s'` covers a DDL `Execute` later in the same pipeline), and a `BEGIN` pulls the earlier statements into its block.
+
+When the server reports an error, Pyx counts the statements it completed first and replays the message up to the failed one: an implicit transaction is rolled back from its start (or from its last `COMMIT`), and an explicit block stays aborted until `ROLLBACK`. Messages the client pipelined after the failed one are applied again on top. Every case above is checked against PostgreSQL 16 and 17 in the end-to-end suite.
+
+A prepared statement is checked at `Parse`, again at `Bind`, and once more at `Execute` if a statement executed since the `Bind` changed the session (for example `SET lock_timeout = 0` run between binding and executing a DDL portal). A refusal for a message queued behind work still running on the server is held back and sent in order, just before the server's `ReadyForQuery` for it.
+
 ## Message Size Limits
 
 - Before the backend sends `AuthenticationOk`, client messages over 64 KiB are refused with SQLSTATE `08P01` and the connection is closed. PostgreSQL itself refuses authentication messages over 65535 bytes.
-- After login, client messages are capped at 64 MB, as before.
+- After login, client messages are capped at 64 MB, except `CopyData`, which may be up to 1 GiB (PostgreSQL's own limit). `CopyData` over 64 KiB is streamed to the server as it arrives: one 60 MB `CopyData` used to allocate 122 MB in Pyx and now allocates 65 KiB, and an 80 MB one, which used to close the connection, goes through with 76 KiB.
 - Backend-to-client messages are capped by `--max-backend-message` (default `1GiB`, PostgreSQL's own limit on one value). Bodies over 64 KiB that Pyx does not need to parse, such as large `DataRow` and `CopyData` messages, are streamed to the client as they arrive instead of being buffered, so a large result row costs Pyx a copy buffer, not its size.
 
 ## Login Checks
@@ -164,9 +170,22 @@ go test -run '^$' -bench . -benchmem ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzInspect -fuzztime 60s ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzReadPacket -fuzztime 30s ./pkg/protocol
 go test -run '^$' -fuzz FuzzReadHeaderBody -fuzztime 30s ./pkg/protocol
+go test -run '^$' -fuzz FuzzReplay -fuzztime 30s ./pkg/proxy
 go build ./...
 python3 .github/scripts/repo_guard.py . --strict
 ```
+
+### End-to-end tests against PostgreSQL
+
+`e2e/` is a separate Go module (so the proxy itself keeps no dependencies) that starts Pyx in front of a real server and drives it with pgx and, when it is on `PATH`, psql. It covers allowed and refused statements on both protocols, `MERGE`, `COPY FROM STDIN`/`TO STDOUT` round trips in text and binary, `COPY ... PROGRAM` refusals, implicit transactions in multi-statement queries and in pipelines (checked against the server's own `SHOW lock_timeout`), response order with refusals queued behind running queries, an 80 MB result row, an 80 MB `CopyData` message, the pre-auth size cap, and PostgreSQL treating vertical tab as whitespace. CI runs it against PostgreSQL 16 and 17.
+
+```bash
+docker run -d --name pyx-pg -e POSTGRES_USER=pyx -e POSTGRES_PASSWORD=pyx-e2e -e POSTGRES_DB=pyx -p 127.0.0.1:5432:5432 postgres:17
+cd e2e
+PYX_E2E_DSN="host=127.0.0.1 port=5432 user=pyx password=pyx-e2e dbname=pyx sslmode=disable" go test -v -race ./...
+```
+
+Without `PYX_E2E_DSN` the suite skips itself.
 
 ## License
 

@@ -33,3 +33,43 @@ jobs:
 
       - name: Run supply-chain security guard
         run: python3 .github/scripts/repo_guard.py . --strict
+
+  e2e:
+    name: End-to-end against PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['16', '17']
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: pyx
+          POSTGRES_PASSWORD: pyx-e2e
+          POSTGRES_DB: pyx
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pyx"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+
+      - name: Set up Go
+        uses: actions/setup-go@41dfa10bad2bb2ae585af6ee5bb4d7d973ad74ed # v5.1.0
+        with:
+          go-version-file: e2e/go.mod
+          cache: true
+          cache-dependency-path: e2e/go.sum
+
+      - name: Run end-to-end suite (pgx and psql through Pyx)
+        working-directory: e2e
+        env:
+          PYX_E2E_DSN: host=127.0.0.1 port=5432 user=pyx password=pyx-e2e dbname=pyx sslmode=disable
+        run: |
+          psql --version || true
+          go test -v -race -count=1 ./...

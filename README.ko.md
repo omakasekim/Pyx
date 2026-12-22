@@ -43,6 +43,12 @@ Pyx는 PostgreSQL과 같은 범위로 `lock_timeout`을 추적합니다. `SET LO
 
 `BEGIN` 없이 여러 문장을 담은 단순 쿼리는 하나의 암묵적 트랜잭션으로 실행되며(0.5.0), Pyx도 이를 그대로 모델링합니다. 그 안의 `ROLLBACK`/`ABORT`는 앞선 `SET`을 되돌리고(`SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE ...`은 차단), `COMMIT`은 `SET LOCAL`을 끝내며, 메시지 중간의 `BEGIN`은 앞선 문장들을 자신의 블록에 포함시킵니다.
 
+확장 프로토콜(`Parse`/`Bind`/`Execute`, pgx·JDBC·libpq 파이프라인)도 같습니다(0.6.0). `BEGIN` 밖에서 다음 `Sync`까지 실행된 문장은 하나의 암묵적 트랜잭션이므로, 그 안의 `ROLLBACK`은 앞서 실행한 `SET`을 되돌리고 `COMMIT`은 유지하며, `SET LOCAL`은 `Sync`까지 유효하고, `BEGIN`은 앞선 문장들을 자신의 블록에 포함시킵니다.
+
+서버가 오류를 보내면 Pyx는 그 전에 완료된 문장 수를 세어 실패한 문장 직전까지 다시 적용합니다. 암묵적 트랜잭션은 시작 시점(또는 마지막 `COMMIT`)으로 롤백되고, 명시적 블록은 `ROLLBACK`까지 실패 상태로 남습니다. 그 뒤에 파이프라인으로 보낸 메시지는 그 위에 다시 적용합니다. 이 동작은 모두 종단 간 테스트에서 PostgreSQL 16·17과 대조합니다.
+
+준비된 문장은 `Parse`와 `Bind`에서 검사하고, `Bind` 이후 실행된 문장이 세션을 바꿨다면(`SET lock_timeout = 0` 등) `Execute`에서 한 번 더 검사합니다. 서버에서 아직 실행 중인 작업 뒤에 놓인 메시지를 거부할 때는 응답 순서를 지키도록 해당 `ReadyForQuery` 직전에 오류를 보냅니다.
+
 ## MERGE와 COPY 검사 (0.5.0)
 
 - `MERGE ... WHEN MATCHED THEN DELETE/UPDATE`는 `ON`이 항진이고 `AND` 필터가 없으면, `WHEN NOT MATCHED BY SOURCE THEN DELETE/UPDATE`는 `ON`이 항상 거짓이면 `UNQUALIFIED_BULK_MUTATION`으로 차단합니다. CTE 안, `WITH ... MERGE`, `EXPLAIN ANALYZE`, `PREPARE ... AS`에서도 같습니다.
@@ -51,7 +57,7 @@ Pyx는 PostgreSQL과 같은 범위로 `lock_timeout`을 추적합니다. `SET LO
 
 ## 메시지 크기 제한 (0.5.0)
 
-- `AuthenticationOk` 이전의 클라이언트 메시지는 64 KiB를 넘으면 SQLSTATE `08P01`로 거부합니다. 로그인 후 클라이언트 메시지 상한은 기존과 같은 64 MB입니다.
+- `AuthenticationOk` 이전의 클라이언트 메시지는 64 KiB를 넘으면 SQLSTATE `08P01`로 거부합니다. 로그인 후 클라이언트 메시지 상한은 64 MB이며, `CopyData`만 PostgreSQL과 같은 1 GiB까지 허용합니다. 64 KiB를 넘는 `CopyData`는 버퍼링하지 않고 서버로 스트리밍합니다(0.6.0): 60 MB 메시지 하나에 122 MB를 할당하던 것이 65 KiB로 줄었고, 연결을 끊던 80 MB 메시지는 76 KiB로 통과합니다.
 - 백엔드에서 클라이언트로 가는 메시지 상한은 `--max-backend-message`(기본 `1GiB`)이며, 64 KiB를 넘는 `DataRow`·`CopyData`는 버퍼링하지 않고 스트리밍합니다.
 
 ## 로그인 검사 (0.3.0)
@@ -107,8 +113,21 @@ go test -run '^$' -bench . -benchmem ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzInspect -fuzztime 60s ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzReadPacket -fuzztime 30s ./pkg/protocol
 go test -run '^$' -fuzz FuzzReadHeaderBody -fuzztime 30s ./pkg/protocol
+go test -run '^$' -fuzz FuzzReplay -fuzztime 30s ./pkg/proxy
 python3 .github/scripts/repo_guard.py . --strict
 ```
+
+### PostgreSQL 종단 간 테스트 (0.6.0)
+
+`e2e/`는 별도 Go 모듈(프록시 본체는 의존성 없음)로, 실제 서버 앞에 Pyx를 띄우고 pgx와 (`PATH`에 있으면) psql로 검사합니다. 두 프로토콜의 허용·차단 문장, `MERGE`, 텍스트·바이너리 `COPY FROM STDIN`/`TO STDOUT` 왕복, `COPY ... PROGRAM` 차단, 다중 문장 쿼리와 파이프라인의 암묵적 트랜잭션(서버의 `SHOW lock_timeout`과 대조), 실행 중인 쿼리 뒤에 놓인 거부의 응답 순서, 80 MB 결과 행, 80 MB `CopyData`, 인증 전 크기 제한, PostgreSQL이 수직 탭을 공백으로 처리하는지를 다룹니다. CI는 PostgreSQL 16과 17에서 실행합니다.
+
+```bash
+docker run -d --name pyx-pg -e POSTGRES_USER=pyx -e POSTGRES_PASSWORD=pyx-e2e -e POSTGRES_DB=pyx -p 127.0.0.1:5432:5432 postgres:17
+cd e2e
+PYX_E2E_DSN="host=127.0.0.1 port=5432 user=pyx password=pyx-e2e dbname=pyx sslmode=disable" go test -v -race ./...
+```
+
+`PYX_E2E_DSN`이 없으면 테스트를 건너뜁니다.
 
 ## 라이선스
 

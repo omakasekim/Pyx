@@ -27,6 +27,7 @@ const (
 	MsgDescribe  = 'D'
 	MsgClose     = 'C'
 	MsgFlush     = 'H'
+	MsgCopyData  = 'd'
 
 	// Backend message types
 	BackendAuthentication       = 'R'

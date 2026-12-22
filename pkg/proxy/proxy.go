@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/omakasekim/Pyx/pkg/gatekeeper"
@@ -273,94 +272,6 @@ func (s *Server) trackConn(c net.Conn, add bool) {
 	}
 }
 
-type pendingQuery struct {
-	startedAt   time.Time
-	prevSession *gatekeeper.SessionState
-	hadError    bool
-	deferredErr *gatekeeper.Hazard
-}
-
-type connSession struct {
-	clientAddr string
-	user       string
-	database   string
-	appName    string
-
-	clientWriteMu sync.Mutex
-	authenticated atomic.Bool
-
-	stateMu       sync.Mutex
-	txStatus      byte
-	sqlSession    *gatekeeper.SessionState
-	preparedStmts map[string]string
-	portals       map[string]string
-
-	pendingMu    sync.Mutex
-	pendingQueue []pendingQuery
-
-	// Accessed solely by pumpClientToBackend
-	skipUntilSync     bool
-	extendedForwarded bool
-	deferredErr       *gatekeeper.Hazard
-	batchPrevSession  *gatekeeper.SessionState
-}
-
-func newConnSession(clientAddr string) *connSession {
-	return &connSession{
-		clientAddr:    clientAddr,
-		txStatus:      protocol.TxIdle,
-		sqlSession:    gatekeeper.NewSessionState(),
-		preparedStmts: make(map[string]string),
-		portals:       make(map[string]string),
-	}
-}
-
-func (cs *connSession) getTxStatus() byte {
-	cs.stateMu.Lock()
-	st := cs.txStatus
-	cs.stateMu.Unlock()
-	if st == 0 {
-		return protocol.TxIdle
-	}
-	return st
-}
-
-func (cs *connSession) writeClientPackets(client net.Conn, pkts ...*protocol.Packet) error {
-	cs.clientWriteMu.Lock()
-	defer cs.clientWriteMu.Unlock()
-	for _, p := range pkts {
-		if _, err := p.WriteTo(client); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (cs *connSession) enqueuePending(pq pendingQuery) {
-	cs.pendingMu.Lock()
-	cs.pendingQueue = append(cs.pendingQueue, pq)
-	cs.pendingMu.Unlock()
-}
-
-func (cs *connSession) markHeadPendingError() {
-	cs.pendingMu.Lock()
-	if len(cs.pendingQueue) > 0 {
-		cs.pendingQueue[0].hadError = true
-	}
-	cs.pendingMu.Unlock()
-}
-
-func (cs *connSession) popPending() (pendingQuery, bool) {
-	cs.pendingMu.Lock()
-	defer cs.pendingMu.Unlock()
-	if len(cs.pendingQueue) == 0 {
-		return pendingQuery{}, false
-	}
-	head := cs.pendingQueue[0]
-	cs.pendingQueue = cs.pendingQueue[1:]
-	return head, true
-}
-
 func (s *Server) handleConnection(client net.Conn) {
 	defer func() {
 		_ = client.Close()
@@ -481,12 +392,10 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 			}
 			return err
 		}
+		sess.noteResponse(pktType)
 		// Only Authentication and ReadyForQuery bodies are parsed; anything else
 		// large (DataRow, CopyData) is relayed without buffering.
 		if bodyLen > streamThreshold && pktType != protocol.BackendAuthentication && pktType != protocol.BackendReadyForQuery {
-			if pktType == protocol.BackendErrorResponse {
-				sess.markHeadPendingError()
-			}
 			if err := sess.streamToClient(client, backendReader, pktType, bodyLen); err != nil {
 				return err
 			}
@@ -506,44 +415,11 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 			}
 		}
 
-		if pkt.Type == protocol.BackendErrorResponse {
-			sess.markHeadPendingError()
-		}
-
 		if pkt.Type == protocol.BackendReadyForQuery {
-			txStatus, statusErr := pkt.ExtractReadyForQuery()
-			pq, hasPending := sess.popPending()
-			if hasPending {
-				s.collector.backendLatency.Observe(time.Since(pq.startedAt))
+			if err := s.relayReadyForQuery(client, sess, pkt); err != nil {
+				return err
 			}
-
-			sess.stateMu.Lock()
-			if hasPending && pq.hadError && pq.prevSession != nil {
-				sess.sqlSession = pq.prevSession
-			}
-			if statusErr == nil {
-				sess.txStatus = txStatus
-				switch txStatus {
-				case protocol.TxIdle:
-					sess.sqlSession.EndTransaction(true)
-				case protocol.TxInBlock:
-					sess.sqlSession.InTransaction = true
-				case protocol.TxFailed:
-					sess.sqlSession.InTransaction = true
-					// A later COMMIT of this block is a rollback.
-					sess.sqlSession.TxFailed = true
-				}
-			}
-			sess.stateMu.Unlock()
-
-			if hasPending && pq.deferredErr != nil {
-				h := pq.deferredErr
-				errPkt := protocol.BuildErrorResponse(h.WireSeverity(), h.SQLState, h.Message, h.Detail)
-				if writeErr := sess.writeClientPackets(client, errPkt, pkt); writeErr != nil {
-					return writeErr
-				}
-				continue
-			}
+			continue
 		}
 
 		if writeErr := sess.writeClientPackets(client, pkt); writeErr != nil {
@@ -552,21 +428,100 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 	}
 }
 
+// relayReadyForQuery settles the oldest pending work and relays the
+// ReadyForQuery, preceded by a queued Pyx refusal if there is one. The client
+// write lock is held throughout, so a refusal answered directly by the client
+// pump can never overtake it.
+func (s *Server) relayReadyForQuery(client net.Conn, sess *connSession, pkt *protocol.Packet) error {
+	txStatus, statusErr := pkt.ExtractReadyForQuery()
+	sess.clientWriteMu.Lock()
+	defer sess.clientWriteMu.Unlock()
+	sess.stateMu.Lock()
+	head := sess.settleLocked(txStatus, statusErr == nil)
+	sess.stateMu.Unlock()
+	if head == nil {
+		return writePackets(client, []*protocol.Packet{pkt})
+	}
+	s.collector.backendLatency.Observe(time.Since(head.startedAt))
+	if h := head.deferredErr; h != nil {
+		errPkt := protocol.BuildErrorResponse(h.WireSeverity(), h.SQLState, h.Message, h.Detail)
+		return writePackets(client, []*protocol.Packet{errPkt, pkt})
+	}
+	return writePackets(client, []*protocol.Packet{pkt})
+}
+
+// MaxClientCopyData caps one client CopyData message after login. Such
+// messages are streamed to the backend, so the cap bounds framing, not memory.
+// PostgreSQL itself accepts CopyData up to 1 GiB.
+const MaxClientCopyData = 1 << 30
+
+// msgFunctionCall is the legacy fast-path FunctionCall message.
+const msgFunctionCall = 'F'
+
+// refuse answers a refused simple query. When earlier work is still waiting
+// for the backend, the refusal is queued behind it by forwarding a Sync, which
+// the backend answers with a ReadyForQuery and nothing else.
+func (s *Server) refuse(client, backend net.Conn, sess *connSession, h gatekeeper.Hazard) error {
+	errPkt := protocol.BuildErrorResponse(h.WireSeverity(), h.SQLState, h.Message, h.Detail)
+	answered, err := sess.answerIfIdle(client, errPkt, protocol.BuildReadyForQuery(sess.getTxStatus()))
+	if err != nil || answered {
+		return err
+	}
+	hCopy := h
+	sess.forwardSync(&hCopy)
+	_, err = protocol.BuildSyncPacket().WriteTo(backend)
+	return err
+}
+
+// refuseExtended starts skipping extended messages until Sync. The refusal is
+// sent at once if nothing was forwarded, or else just before the backend's
+// ReadyForQuery for that Sync.
+func (s *Server) refuseExtended(client net.Conn, sess *connSession, h gatekeeper.Hazard) error {
+	sess.skipUntilSync = true
+	errPkt := protocol.BuildErrorResponse(h.WireSeverity(), h.SQLState, h.Message, h.Detail)
+	answered, err := sess.answerIfIdle(client, errPkt)
+	if err != nil {
+		return err
+	}
+	sess.answeredDirect = answered
+	if !answered {
+		hCopy := h
+		sess.deferredErr = &hCopy
+	}
+	return nil
+}
+
 func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net.Conn, sess *connSession) error {
 	for {
 		pktType, bodyLen, err := protocol.ReadHeader(clientReader)
 		if err == nil {
 			// The auth state is read after the header arrives: a client sends its
 			// next message only once it has seen AuthenticationOk.
+			authed := sess.authenticated.Load()
 			limit := protocol.MaxMessageSize
-			if !sess.authenticated.Load() {
+			if !authed {
 				limit = protocol.MaxPreAuthMessageSize
+			} else if pktType == protocol.MsgCopyData {
+				limit = MaxClientCopyData
 			}
 			if bodyLen > limit {
 				errPkt := protocol.BuildErrorResponse("FATAL", "08P01",
 					fmt.Sprintf("message of %d bytes exceeds the %d-byte limit", bodyLen, limit), "")
 				_ = sess.writeClientPackets(client, errPkt)
 				return fmt.Errorf("client message %q of %d bytes over limit %d: %w", pktType, bodyLen, limit, protocol.ErrInvalidPacketLen)
+			}
+			// Pyx never parses CopyData, so a large one is relayed as it arrives.
+			if authed && pktType == protocol.MsgCopyData && bodyLen > streamThreshold {
+				if err := protocol.WriteHeader(backend, pktType, bodyLen); err != nil {
+					return err
+				}
+				if _, err := io.CopyN(backend, clientReader, int64(bodyLen)); err != nil {
+					if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+						return nil
+					}
+					return err
+				}
+				continue
 			}
 		}
 		var pkt *protocol.Packet
@@ -598,17 +553,15 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			// Simple query resets any stale extended-query skip state.
 			sess.skipUntilSync = false
 			sess.extendedForwarded = false
+			sess.answeredDirect = false
 			sess.deferredErr = nil
-			sess.batchPrevSession = nil
 
 			s.collector.totalQueries.Add(1)
 			s.collector.simpleQueries.Add(1)
 
 			query, qErr := pkt.ExtractQuery()
 			if qErr == nil && query != "" {
-				sess.stateMu.Lock()
-				snap := sess.sqlSession.Clone()
-				sess.stateMu.Unlock()
+				snap, _ := sess.snapshot()
 
 				t0 := time.Now()
 				hazards := s.gk.InspectWithSession(query, snap)
@@ -629,11 +582,8 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 						if s.cfg.Verbose {
 							log.Printf("[pyx-blocked] Strict mode active: returning SQLSTATE %s to client", h.SQLState)
 						}
-
-						errPkt := protocol.BuildErrorResponse(h.WireSeverity(), h.SQLState, h.Message, h.Detail)
-						readyPkt := protocol.BuildReadyForQuery(sess.getTxStatus())
-						if writeErr := sess.writeClientPackets(client, errPkt, readyPkt); writeErr != nil {
-							return writeErr
+						if err := s.refuse(client, backend, sess, h); err != nil {
+							return err
 						}
 						continue
 					}
@@ -645,15 +595,10 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 					s.collector.allowedQueries.Add(1)
 					s.emitAudit(sess, "Query", "", "ALLOW", inspectDur, query, nil)
 				}
-
-				sess.stateMu.Lock()
-				prev := sess.sqlSession.Clone()
-				sess.sqlSession.ApplySQL(query)
-				sess.stateMu.Unlock()
-				sess.enqueuePending(pendingQuery{startedAt: time.Now(), prevSession: prev})
 			} else {
-				sess.enqueuePending(pendingQuery{startedAt: time.Now()})
+				query = ""
 			}
+			sess.forwardSimple(query)
 
 			if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
 				return writeErr
@@ -669,9 +614,7 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 
 			stmtName, query, _, pErr := pkt.ExtractParse()
 			if pErr == nil && query != "" {
-				sess.stateMu.Lock()
-				snap := sess.sqlSession.Clone()
-				sess.stateMu.Unlock()
+				snap, _ := sess.snapshot()
 
 				t0 := time.Now()
 				hazards := s.gk.InspectWithSession(query, snap)
@@ -689,15 +632,8 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 					if block {
 						s.collector.blockedQueries.Add(1)
 						s.emitAudit(sess, "Parse", stmtName, "BLOCK", inspectDur, query, hazards)
-						sess.skipUntilSync = true
-						if !sess.extendedForwarded {
-							errPkt := protocol.BuildErrorResponse(h.WireSeverity(), h.SQLState, h.Message, h.Detail)
-							if writeErr := sess.writeClientPackets(client, errPkt); writeErr != nil {
-								return writeErr
-							}
-						} else {
-							hCopy := h
-							sess.deferredErr = &hCopy
+						if err := s.refuseExtended(client, sess, h); err != nil {
+							return err
 						}
 						continue
 					}
@@ -709,7 +645,8 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 					s.collector.allowedQueries.Add(1)
 					s.emitAudit(sess, "Parse", stmtName, "ALLOW", inspectDur, query, nil)
 				}
-
+			}
+			if pErr == nil {
 				sess.stateMu.Lock()
 				sess.preparedStmts[stmtName] = query
 				sess.stateMu.Unlock()
@@ -727,38 +664,17 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 
 			if portalName, stmtName, bErr := pkt.ExtractBind(); bErr == nil {
 				sess.stateMu.Lock()
-				sql, known := sess.preparedStmts[stmtName]
-				snap := sess.sqlSession.Clone()
+				sql := sess.preparedStmts[stmtName]
 				sess.stateMu.Unlock()
-
-				if known && sql != "" {
-					t0 := time.Now()
-					hazards := s.gk.InspectWithSession(sql, snap)
-					inspectDur := time.Since(t0)
-					s.collector.inspectionLatency.Observe(inspectDur)
-
-					if len(hazards) > 0 {
-						if block, h := s.gk.ShouldBlock(hazards); block {
-							s.collector.RecordHazards(hazards)
-							s.collector.blockedQueries.Add(1)
-							s.emitAudit(sess, "Bind", stmtName, "BLOCK", inspectDur, sql, hazards)
-							sess.skipUntilSync = true
-							if !sess.extendedForwarded {
-								errPkt := protocol.BuildErrorResponse(h.WireSeverity(), h.SQLState, h.Message, h.Detail)
-								if writeErr := sess.writeClientPackets(client, errPkt); writeErr != nil {
-									return writeErr
-								}
-							} else {
-								hCopy := h
-								sess.deferredErr = &hCopy
-							}
-							continue
-						}
-					}
+				blocked, gen, err := s.reinspect(client, sess, "Bind", stmtName, sql)
+				if err != nil {
+					return err
 				}
-
+				if blocked {
+					continue
+				}
 				sess.stateMu.Lock()
-				sess.portals[portalName] = stmtName
+				sess.portals[portalName] = portalInfo{stmt: stmtName, gen: gen}
 				sess.stateMu.Unlock()
 			}
 
@@ -772,18 +688,28 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 				continue
 			}
 
+			sql := ""
 			if portalName, _, eErr := pkt.ExtractExecute(); eErr == nil {
 				sess.stateMu.Lock()
-				if stmtName, ok := sess.portals[portalName]; ok {
-					if sql, ok := sess.preparedStmts[stmtName]; ok && sql != "" {
-						if sess.batchPrevSession == nil {
-							sess.batchPrevSession = sess.sqlSession.Clone()
-						}
-						sess.sqlSession.ApplySQL(sql)
+				portal, known := sess.portals[portalName]
+				if known {
+					sql = sess.preparedStmts[portal.stmt]
+				}
+				stale := known && portal.gen != sess.stateGen
+				sess.stateMu.Unlock()
+				// Statements executed since the Bind may have changed what this
+				// one would be checked against (a SET lock_timeout = 0, say).
+				if stale && sql != "" {
+					blocked, _, err := s.reinspect(client, sess, "Execute", portal.stmt, sql)
+					if err != nil {
+						return err
+					}
+					if blocked {
+						continue
 					}
 				}
-				sess.stateMu.Unlock()
 			}
+			sess.forwardExecute(sql)
 
 			sess.extendedForwarded = true
 			if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
@@ -818,38 +744,29 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			}
 
 		case protocol.MsgSync:
-			if sess.skipUntilSync {
-				sess.skipUntilSync = false
-				if !sess.extendedForwarded {
-					readyPkt := protocol.BuildReadyForQuery(sess.getTxStatus())
-					if writeErr := sess.writeClientPackets(client, readyPkt); writeErr != nil {
-						return writeErr
-					}
-					continue
-				}
-				deferred := sess.deferredErr
-				sess.deferredErr = nil
-				sess.extendedForwarded = false
-				prev := sess.batchPrevSession
-				sess.batchPrevSession = nil
-				sess.enqueuePending(pendingQuery{
-					startedAt:   time.Now(),
-					prevSession: prev,
-					deferredErr: deferred,
-				})
-				if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
+			skipped := sess.skipUntilSync
+			direct := sess.answeredDirect
+			deferred := sess.deferredErr
+			sess.skipUntilSync = false
+			sess.answeredDirect = false
+			sess.deferredErr = nil
+			sess.extendedForwarded = false
+			if skipped && direct {
+				// The refusal went out already and nothing reached the backend.
+				readyPkt := protocol.BuildReadyForQuery(sess.getTxStatus())
+				if writeErr := sess.writeClientPackets(client, readyPkt); writeErr != nil {
 					return writeErr
 				}
 				continue
 			}
+			sess.forwardSync(deferred)
+			if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
+				return writeErr
+			}
 
-			sess.extendedForwarded = false
-			prev := sess.batchPrevSession
-			sess.batchPrevSession = nil
-			sess.enqueuePending(pendingQuery{
-				startedAt:   time.Now(),
-				prevSession: prev,
-			})
+		case msgFunctionCall:
+			// The backend answers a FunctionCall with ReadyForQuery.
+			sess.forwardSync(nil)
 			if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
 				return writeErr
 			}
@@ -860,6 +777,31 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			}
 		}
 	}
+}
+
+// reinspect checks a prepared statement again against the current session
+// state before a Bind or Execute is forwarded. It reports whether the message
+// was refused, and the state generation it was checked against.
+func (s *Server) reinspect(client net.Conn, sess *connSession, protoMsg, stmtName, sql string) (bool, uint64, error) {
+	snap, gen := sess.snapshot()
+	if sql == "" {
+		return false, gen, nil
+	}
+	t0 := time.Now()
+	hazards := s.gk.InspectWithSession(sql, snap)
+	inspectDur := time.Since(t0)
+	s.collector.inspectionLatency.Observe(inspectDur)
+	if len(hazards) == 0 {
+		return false, gen, nil
+	}
+	block, h := s.gk.ShouldBlock(hazards)
+	if !block {
+		return false, gen, nil
+	}
+	s.collector.RecordHazards(hazards)
+	s.collector.blockedQueries.Add(1)
+	s.emitAudit(sess, protoMsg, stmtName, "BLOCK", inspectDur, sql, hazards)
+	return true, gen, s.refuseExtended(client, sess, h)
 }
 
 func (s *Server) emitAudit(sess *connSession, protoMsg, stmtName, decision string, inspectDur time.Duration, sql string, hazards []gatekeeper.Hazard) {

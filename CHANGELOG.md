@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- End-to-end suite against a real PostgreSQL server (`e2e/`, a separate Go module using pgx, so the proxy module keeps no dependencies). It starts Pyx in-process and covers allowed and refused statements on both protocols, `MERGE`, text and binary `COPY FROM STDIN`/`TO STDOUT` round trips, `COPY ... PROGRAM` refusals, implicit transactions in multi-statement queries and pipelines (each checked against the server's own `SHOW lock_timeout`), response order, an 80 MB result row, an 80 MB `CopyData` message, the pre-auth cap, psql (`\copy` in and out, a refusal) and vertical tab. Set `PYX_E2E_DSN` to run it; CI runs it against PostgreSQL 16 and 17 as a `services: postgres` job. Confirmed on PostgreSQL 17.12: the server treats `\v` as whitespace, so `SELECT\v1` and `DROP\vTABLE t` run, which is what the 0.4.0 lexer change assumed.
+- `FuzzReplay` checks that replaying successful work reproduces the state Pyx assumed while forwarding it.
+- `protocol.MsgCopyData`, `proxy.MaxClientCopyData`, and `SessionState.ApplyPipelineStatement`, `BeginPipelineStatement`, `EndPipeline`, `FailStatement` and `Equal`.
+
+### Fixed
+- Extended protocol: everything executed up to `Sync` outside `BEGIN` is one implicit transaction, but Pyx handled each `Execute` alone. A pipeline `SET lock_timeout = '2s'`, `ROLLBACK`, `Sync` (or a pgx batch with those two statements) left Pyx believing the timeout was set while PostgreSQL had rolled it back, so the next `ALTER TABLE` passed with no lock timeout. `ROLLBACK`/`ABORT` in a pipeline now undo the `SET`s before them, `COMMIT` keeps them, `SET LOCAL` lasts until `Sync`, and `BEGIN` takes the earlier statements into its block. Against PostgreSQL 17 the new e2e suite failed 9 checks on 0.5.0, 7 of them cases where Pyx's view of `lock_timeout` disagreed with the server's; all pass now.
+- After a server error, Pyx restored the whole session to its state before the message. That was wrong when the message committed before failing: `SET lock_timeout = '2s'`, then `RESET lock_timeout; COMMIT; SELECT 1/0` (simple query or pipeline) brought the 2s back in Pyx although the `RESET` was committed. It also discarded messages the client had pipelined after the failed one, so `SELECT 1/0` and `RESET lock_timeout` sent back to back left Pyx with the old timeout. Pyx now counts completed statements, replays the failed message up to the failing statement with PostgreSQL's rollback rules, and re-applies the later queued messages.
+- A portal bound while `lock_timeout` was set could be executed after another statement in the same pipeline set it to 0, and Pyx did not check it again. `Execute` now re-checks the statement when the session changed since its `Bind`.
+- A refused query sent while an earlier query was still running was answered first, ahead of the earlier query's results. The refusal is now queued behind it (Pyx forwards a `Sync`, which the server answers with only `ReadyForQuery`, and sends the error just before it). A `FunctionCall` message now takes its place in that queue too; before, its `ReadyForQuery` was matched to the next query's bookkeeping.
+
+### Changed
+- After login, `CopyData` messages may be up to 1 GiB (PostgreSQL's own limit) instead of 64 MB, and those over 64 KiB are streamed to the server instead of buffered. One 60 MB `CopyData` allocated 122 MB in Pyx and now allocates 65 KiB; an 80 MB one used to close the connection and now goes through with 76 KiB. Other client messages keep the 64 MB cap.
+- A single-statement simple query outside a transaction now ends its `SET LOCAL` when the message ends, rather than when `ReadyForQuery` arrives. The result is the same.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

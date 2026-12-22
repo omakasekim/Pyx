@@ -170,9 +170,10 @@ func (s *SessionState) ApplySQL(sql string) {
 
 // BeginMessage starts a simple-query message of n statements. Outside an
 // explicit block, a message with more than one statement runs as an implicit
-// transaction block.
+// transaction block. Inside an open extended-protocol pipeline the pipeline's
+// implicit block continues.
 func (s *SessionState) BeginMessage(n int) {
-	if s == nil {
+	if s == nil || s.implicit {
 		return
 	}
 	s.implicit = n > 1 && !s.InTransaction
@@ -181,13 +182,88 @@ func (s *SessionState) BeginMessage(n int) {
 	}
 }
 
-// EndMessage commits a still-open implicit block, which ends any SET LOCAL.
+// EndMessage ends a simple-query message. Outside an explicit block the
+// statements have been committed, which ends any SET LOCAL.
 func (s *SessionState) EndMessage() {
-	if s == nil || !s.implicit {
+	if s == nil {
 		return
 	}
 	s.implicit = false
+	if !s.InTransaction {
+		s.ResetLocal()
+	}
+}
+
+// ApplyPipelineStatement applies one statement run by an extended-protocol
+// Execute. Outside an explicit block, everything executed up to the next Sync
+// runs in one implicit transaction: PostgreSQL commits it at Sync, a ROLLBACK
+// in it undoes the SETs before it, and a BEGIN takes them into the new block.
+func (s *SessionState) ApplyPipelineStatement(sql string) {
+	if s == nil {
+		return
+	}
+	stmts := LexStatements(sql)
+	if len(stmts) == 0 {
+		return
+	}
+	s.BeginPipelineStatement()
+	// The extended protocol allows one statement per Parse.
+	s.ApplyTokens(stmts[0].Tokens)
+}
+
+// BeginPipelineStatement opens the pipeline's implicit block, if none is open.
+func (s *SessionState) BeginPipelineStatement() {
+	if s == nil || s.implicit || s.InTransaction {
+		return
+	}
+	s.implicit = true
+	s.implicitStart = s.captureLockTimeout()
+}
+
+// EndPipeline handles Sync: an implicit block still open is committed.
+func (s *SessionState) EndPipeline() {
+	s.EndMessage()
+}
+
+// FailStatement records that PostgreSQL reported an error for the statement
+// about to run. An explicit block becomes aborted, keeping its settings until
+// ROLLBACK; an implicit block is rolled back at once. Every later statement up
+// to the end of the message (or the next Sync) is skipped by the server.
+func (s *SessionState) FailStatement() {
+	if s == nil {
+		return
+	}
+	if s.InTransaction {
+		s.TxFailed = true
+		return
+	}
+	if s.implicit {
+		s.restoreLockTimeout(s.implicitStart)
+		s.implicit = false
+	}
 	s.ResetLocal()
+}
+
+// Equal reports whether two states agree on everything Pyx tracks.
+func (s *SessionState) Equal(o *SessionState) bool {
+	if s == nil || o == nil {
+		return s == o
+	}
+	if s.InTransaction != o.InTransaction || s.TxFailed != o.TxFailed ||
+		s.captureLockTimeout() != o.captureLockTimeout() ||
+		s.implicit != o.implicit || s.implicitStart != o.implicitStart ||
+		(s.txStart == nil) != (o.txStart == nil) || len(s.savepoints) != len(o.savepoints) {
+		return false
+	}
+	if s.txStart != nil && *s.txStart != *o.txStart {
+		return false
+	}
+	for i := range s.savepoints {
+		if s.savepoints[i] != o.savepoints[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // ApplyTokens updates SessionState based on a single lexed statement's tokens.
