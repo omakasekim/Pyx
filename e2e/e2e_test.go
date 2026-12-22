@@ -597,24 +597,33 @@ func TestPreAuthCap(t *testing.T) {
 	connect(t, proxyDSN)
 }
 
-// PostgreSQL's lexer treats vertical tab as whitespace (scan.l: space [ \t\n\r\f\v]),
-// which is why Pyx does too.
+// PostgreSQL 17 and later treat vertical tab as whitespace between tokens, so
+// DROP<VT>TABLE runs as a DROP there; PostgreSQL 16 rejects it as a syntax
+// error. Pyx treats it as whitespace, which matches 17 and costs nothing on 16
+// (it refuses a statement the server would not run anyway).
 func TestVerticalTabIsWhitespace(t *testing.T) {
 	table(t, "e2e_vt", "id int")
 	d := connect(t, directDSN)
-	var n int
-	if err := d.QueryRow(ctxT(t), "SELECT\v1", pgx.QueryExecModeSimpleProtocol).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("PostgreSQL rejected SELECT<VT>1: %v", err)
-	}
-	// The server would run DROP<VT>TABLE as a DROP.
-	tx, err := d.Begin(ctxT(t))
-	if err != nil {
+	var version int
+	if err := d.QueryRow(ctxT(t), "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.Exec(ctxT(t), "DROP\vTABLE\ve2e_vt", pgx.QueryExecModeSimpleProtocol); err != nil {
-		t.Fatalf("PostgreSQL rejected DROP<VT>TABLE: %v", err)
+	var n int
+	err := d.QueryRow(ctxT(t), "SELECT\v1", pgx.QueryExecModeSimpleProtocol).Scan(&n)
+	tx, txErr := d.Begin(ctxT(t))
+	if txErr != nil {
+		t.Fatal(txErr)
 	}
+	_, dropErr := tx.Exec(ctxT(t), "DROP\vTABLE\ve2e_vt", pgx.QueryExecModeSimpleProtocol)
 	_ = tx.Rollback(ctxT(t))
+	if version >= 170000 {
+		if err != nil || n != 1 || dropErr != nil {
+			t.Fatalf("PostgreSQL %d: SELECT<VT>1 -> %v, DROP<VT>TABLE -> %v; want both to run", version, err, dropErr)
+		}
+	} else if pgCode(err) != "42601" || pgCode(dropErr) != "42601" {
+		t.Fatalf("PostgreSQL %d: SELECT<VT>1 -> %v, DROP<VT>TABLE -> %v; want syntax errors", version, err, dropErr)
+	}
+	t.Logf("PostgreSQL %d: vertical tab is whitespace: %v", version, err == nil)
 
 	c := connect(t, proxyDSN)
 	for _, sql := range []string{"DROP\vTABLE\ve2e_vt", "TRUNCATE\ve2e_vt", "DELETE\vFROM\ve2e_vt"} {

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-22
+
+### Fixed
+- The vertical-tab e2e test failed on PostgreSQL 16 in CI: only PostgreSQL 17 and later treat `\v` as whitespace (checked on 17.12: `SELECT\v1` and `DROP\vTABLE t` run). PostgreSQL 16 rejects both as syntax errors, so the 0.4.0 note that "PostgreSQL's scanner treats `\v` as whitespace" holds from 17 on. The test now expects each version's behaviour. Pyx keeps treating `\v` as whitespace, which matches 17 and on 16 only refuses statements the server would not run. Pyx's behaviour is unchanged.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

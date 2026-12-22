@@ -96,7 +96,7 @@ func lexTokens(sql string) []Token {
 		ch := sql[i]
 
 		// Whitespace
-		// Vertical tab is whitespace to PostgreSQL's scanner too.
+		// Vertical tab is whitespace to PostgreSQL 17+'s scanner (16 rejects it).
 		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v' {
 			if ch == '\n' {
 				line++

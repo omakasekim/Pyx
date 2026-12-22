@@ -119,7 +119,7 @@ python3 .github/scripts/repo_guard.py . --strict
 
 ### PostgreSQL 종단 간 테스트 (0.6.0)
 
-`e2e/`는 별도 Go 모듈(프록시 본체는 의존성 없음)로, 실제 서버 앞에 Pyx를 띄우고 pgx와 (`PATH`에 있으면) psql로 검사합니다. 두 프로토콜의 허용·차단 문장, `MERGE`, 텍스트·바이너리 `COPY FROM STDIN`/`TO STDOUT` 왕복, `COPY ... PROGRAM` 차단, 다중 문장 쿼리와 파이프라인의 암묵적 트랜잭션(서버의 `SHOW lock_timeout`과 대조), 실행 중인 쿼리 뒤에 놓인 거부의 응답 순서, 80 MB 결과 행, 80 MB `CopyData`, 인증 전 크기 제한, PostgreSQL이 수직 탭을 공백으로 처리하는지를 다룹니다. CI는 PostgreSQL 16과 17에서 실행합니다.
+`e2e/`는 별도 Go 모듈(프록시 본체는 의존성 없음)로, 실제 서버 앞에 Pyx를 띄우고 pgx와 (`PATH`에 있으면) psql로 검사합니다. 두 프로토콜의 허용·차단 문장, `MERGE`, 텍스트·바이너리 `COPY FROM STDIN`/`TO STDOUT` 왕복, `COPY ... PROGRAM` 차단, 다중 문장 쿼리와 파이프라인의 암묵적 트랜잭션(서버의 `SHOW lock_timeout`과 대조), 실행 중인 쿼리 뒤에 놓인 거부의 응답 순서, 80 MB 결과 행, 80 MB `CopyData`, 인증 전 크기 제한, 서버가 수직 탭을 어떻게 처리하는지를 다룹니다. CI는 PostgreSQL 16과 17에서 실행합니다. PostgreSQL 17은 `\v`를 공백으로 처리하지만(`DROP\vTABLE t` 실행), 16은 구문 오류로 거부합니다. Pyx는 공백으로 처리하므로 17과 일치하고, 16에서는 서버가 어차피 실행하지 않을 문장만 거부합니다.
 
 ```bash
 docker run -d --name pyx-pg -e POSTGRES_USER=pyx -e POSTGRES_PASSWORD=pyx-e2e -e POSTGRES_DB=pyx -p 127.0.0.1:5432:5432 postgres:17
