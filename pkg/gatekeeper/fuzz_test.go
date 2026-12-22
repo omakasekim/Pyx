@@ -14,6 +14,10 @@ var fuzzSeeds = []string{
 	"EXPLAIN (ANALYZE) PREPARE p AS UPDATE t SET a = $1",
 	"BEGIN; SAVEPOINT s; SET lock_timeout = 5; ROLLBACK TO s; RELEASE s; COMMIT AND CHAIN",
 	"VACUUM (FULL) t; CREATE INDEX i ON t(c); DROP SCHEMA s CASCADE",
+	"MERGE INTO t USING s ON true WHEN MATCHED AND CASE WHEN a THEN b END THEN UPDATE SET x = 1 WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING *",
+	"WITH m AS (MERGE INTO ONLY a.t AS x USING (SELECT 1) s ON 1 = 0 WHEN NOT MATCHED THEN DO NOTHING RETURNING 1) SELECT 1",
+	"COPY (DELETE FROM t RETURNING *) TO PROGRAM 'x'; COPY BINARY t (a, b) FROM U&'/f' WITH (FORMAT csv); COPY t FROM STDIN",
+	"SET lock_timeout = '2s'; ROLLBACK; SET LOCAL lock_timeout = 1; BEGIN; COMMIT AND CHAIN; ABORT; ALTER TABLE t ADD c int",
 }
 
 // FuzzInspect feeds hostile SQL to the lexer, session tracker and every rule.
@@ -37,6 +41,26 @@ func FuzzInspect(f *testing.F) {
 		}
 		_ = gk.BuildReport(sql, "fuzz")
 		session.ApplySQL(sql)
+		if session.implicit {
+			t.Fatalf("ApplySQL left an implicit block open")
+		}
+		// MERGE and COPY hazards always name what they act on.
+		for _, h := range hazards {
+			if h.Type == HazardUnqualifiedMutation && h.Table == "" {
+				t.Fatalf("bulk-mutation hazard without a table: %+v", h)
+			}
+			if (h.Type == HazardCopyProgram || h.Type == HazardCopyServerFile) && h.Severity == "" {
+				t.Fatalf("COPY hazard without severity: %+v", h)
+			}
+		}
+		// A statement that is not COPY can never yield a COPY hazard.
+		if len(hazards) > 0 && !strings.Contains(strings.ToUpper(sql), "COPY") {
+			for _, h := range hazards {
+				if h.Type == HazardCopyProgram || h.Type == HazardCopyServerFile {
+					t.Fatalf("COPY hazard for non-COPY input %q", sql)
+				}
+			}
+		}
 
 		// Re-join the tokens with different separators: the verdict must not move.
 		stmts := LexStatements(sql)

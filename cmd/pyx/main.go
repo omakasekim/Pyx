@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -15,7 +16,7 @@ import (
 	"github.com/omakasekim/Pyx/pkg/proxy"
 )
 
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -36,6 +37,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	auditLogPath := fs.String("audit-log", "", "File path (or '-' for stdout) for NDJSON audit trail logging")
 	metricsAddr := fs.String("metrics-addr", "", "Optional HTTP listen address for /metrics JSON and /healthz (e.g. '127.0.0.1:9090')")
 	reportJSONPath := fs.String("report-json", "", "Optional file path to write final JSON metrics report on shutdown")
+	maxBackendMessage := fs.String("max-backend-message", "1GiB", "Largest backend-to-client message relayed (bytes, or with KiB/MiB/GiB suffix); larger ones are streamed, not buffered")
+	copyProgram := fs.String("copy-program", "", "Policy for COPY ... FROM/TO PROGRAM: deny (default), warn or allow")
+	copyServerFile := fs.String("copy-server-file", "", "Policy for COPY ... FROM/TO a server file: deny, warn (default) or allow")
 	verbose := fs.Bool("verbose", true, "Enable detailed wire interception logs")
 	showVersion := fs.Bool("version", false, "Print Pyx version and exit")
 
@@ -78,6 +82,17 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if *maxLockTimeout != "" {
 		pol.MaxLockTimeout = *maxLockTimeout
+	}
+	if *copyProgram != "" {
+		pol.CopyProgram = gatekeeper.CopyAction(strings.ToLower(*copyProgram))
+	}
+	if *copyServerFile != "" {
+		pol.CopyServerFile = gatekeeper.CopyAction(strings.ToLower(*copyServerFile))
+	}
+	maxBackend, err := parseSize(*maxBackendMessage)
+	if err != nil {
+		fmt.Fprintf(stderr, "pyx: invalid --max-backend-message: %v\n", err)
+		return 2
 	}
 	if err := pol.Validate(); err != nil {
 		fmt.Fprintf(stderr, "pyx: invalid policy configuration: %v\n", err)
@@ -156,6 +171,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		Verbose:     *verbose,
 		AuditWriter: auditWriter,
 		MetricsAddr: *metricsAddr,
+
+		MaxBackendMessage: maxBackend,
 	}
 
 	srv := proxy.NewServer(cfg)
@@ -211,4 +228,30 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	return 0
+}
+
+// parseSize parses a positive byte count such as "1048576", "64KiB", "256MB"
+// or "1g" (K, M and G are binary multiples). The result must fit a PostgreSQL
+// message length field.
+func parseSize(s string) (int, error) {
+	t := strings.ToLower(strings.TrimSpace(s))
+	mult := 1
+	for _, suf := range []struct {
+		s string
+		m int
+	}{{"kib", 1 << 10}, {"mib", 1 << 20}, {"gib", 1 << 30}, {"kb", 1 << 10}, {"mb", 1 << 20}, {"gb", 1 << 30}, {"k", 1 << 10}, {"m", 1 << 20}, {"g", 1 << 30}, {"b", 1}} {
+		if strings.HasSuffix(t, suf.s) {
+			t, mult = strings.TrimSuffix(t, suf.s), suf.m
+			break
+		}
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%q is not a positive size", s)
+	}
+	const maxBody = 1<<31 - 1 - 4
+	if n > maxBody/int64(mult) {
+		return 0, fmt.Errorf("%q exceeds the 2 GiB protocol limit", s)
+	}
+	return int(n) * mult, nil
 }

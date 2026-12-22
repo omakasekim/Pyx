@@ -24,6 +24,13 @@ type SessionState struct {
 	txStart *lockTimeoutState
 	// savepoints holds the settings at each open SAVEPOINT, oldest first.
 	savepoints []namedLockTimeoutState
+
+	// implicit is set while a multi-statement simple query runs outside an
+	// explicit block: PostgreSQL executes it as one implicit transaction, so a
+	// ROLLBACK in it undoes the SETs before it and a BEGIN takes them into the
+	// new block. implicitStart holds the settings when that block began.
+	implicit      bool
+	implicitStart lockTimeoutState
 }
 
 type lockTimeoutState struct {
@@ -62,6 +69,11 @@ func (s *SessionState) beginTransaction() {
 	s.InTransaction = true
 	s.TxFailed = false
 	st := s.captureLockTimeout()
+	if s.implicit {
+		// Statements already run in the implicit block become part of this one.
+		st = s.implicitStart
+		s.implicit = false
+	}
 	s.txStart = &st
 	s.savepoints = nil
 }
@@ -142,14 +154,40 @@ func (s *SessionState) ResetLocal() {
 	s.LocalLockTimeout = 0
 }
 
-// ApplySQL parses sql and applies any transaction or lock_timeout state transitions.
+// ApplySQL parses sql as one simple-query message and applies any transaction
+// or lock_timeout state transitions.
 func (s *SessionState) ApplySQL(sql string) {
 	if s == nil {
 		return
 	}
-	for _, stmt := range LexStatements(sql) {
+	stmts := LexStatements(sql)
+	s.BeginMessage(len(stmts))
+	for _, stmt := range stmts {
 		s.ApplyTokens(stmt.Tokens)
 	}
+	s.EndMessage()
+}
+
+// BeginMessage starts a simple-query message of n statements. Outside an
+// explicit block, a message with more than one statement runs as an implicit
+// transaction block.
+func (s *SessionState) BeginMessage(n int) {
+	if s == nil {
+		return
+	}
+	s.implicit = n > 1 && !s.InTransaction
+	if s.implicit {
+		s.implicitStart = s.captureLockTimeout()
+	}
+}
+
+// EndMessage commits a still-open implicit block, which ends any SET LOCAL.
+func (s *SessionState) EndMessage() {
+	if s == nil || !s.implicit {
+		return
+	}
+	s.implicit = false
+	s.ResetLocal()
 }
 
 // ApplyTokens updates SessionState based on a single lexed statement's tokens.
@@ -256,6 +294,17 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 // endTransactionStatement ends the block and, for COMMIT/ROLLBACK AND CHAIN,
 // opens a new one straight away.
 func (s *SessionState) endTransactionStatement(tokens []Token, committed bool) {
+	if s.implicit && !s.InTransaction {
+		// COMMIT or ROLLBACK closes the implicit block (PostgreSQL warns that
+		// there is no transaction in progress); the statements after it run in
+		// a new implicit block. AND CHAIN is an error here.
+		if !committed {
+			s.restoreLockTimeout(s.implicitStart)
+		}
+		s.ResetLocal()
+		s.implicitStart = s.captureLockTimeout()
+		return
+	}
 	chain := false
 	for i := 1; i+1 < len(tokens); i++ {
 		if isWord(tokens[i], "AND") && isWord(tokens[i+1], "CHAIN") {

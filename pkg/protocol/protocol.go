@@ -97,29 +97,67 @@ func ReadStartupPacket(r io.Reader) (*Packet, error) {
 	}, nil
 }
 
-// ReadPacket reads a standard typed PostgreSQL packet from an io.Reader.
+// MaxMessageSize is the largest message body ReadPacket accepts (64 MB).
+const MaxMessageSize = 64 << 20
+
+// MaxPreAuthMessageSize is the largest client message body accepted before
+// authentication completes. PostgreSQL itself refuses authentication tokens
+// over 65535 bytes (PG_MAX_AUTH_TOKEN_LENGTH).
+const MaxPreAuthMessageSize = 64 << 10
+
+// ReadPacket reads a standard typed PostgreSQL packet from an io.Reader,
+// accepting bodies up to MaxMessageSize.
 func ReadPacket(r io.Reader) (*Packet, error) {
-	var header [5]byte // 1 byte Type + 4 bytes Length
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, err
-	}
+	return ReadPacketLimit(r, MaxMessageSize)
+}
 
-	pktType := header[0]
-	pktLen := int32(binary.BigEndian.Uint32(header[1:5]))
-	if pktLen < 4 || pktLen > 67108864 { // 64 MB maximum message safety boundary
-		return nil, ErrInvalidPacketLen
-	}
-
-	payload, err := readPayload(r, int(pktLen-4))
+// ReadPacketLimit is ReadPacket with a caller-chosen body size limit.
+func ReadPacketLimit(r io.Reader, maxBody int) (*Packet, error) {
+	pktType, bodyLen, err := ReadHeader(r)
 	if err != nil {
 		return nil, err
 	}
+	if bodyLen > maxBody {
+		return nil, ErrInvalidPacketLen
+	}
+	return ReadBody(r, pktType, bodyLen)
+}
 
+// ReadHeader reads a typed message header and returns its type and body
+// length (the announced length minus its own 4 bytes).
+func ReadHeader(r io.Reader) (pktType byte, bodyLen int, err error) {
+	var header [5]byte // 1 byte Type + 4 bytes Length
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return 0, 0, err
+	}
+	pktLen := int32(binary.BigEndian.Uint32(header[1:5]))
+	if pktLen < 4 {
+		return 0, 0, ErrInvalidPacketLen
+	}
+	return header[0], int(pktLen - 4), nil
+}
+
+// ReadBody reads the bodyLen-byte body of a message whose header ReadHeader
+// returned.
+func ReadBody(r io.Reader, pktType byte, bodyLen int) (*Packet, error) {
+	payload, err := readPayload(r, bodyLen)
+	if err != nil {
+		return nil, err
+	}
 	return &Packet{
 		Type:    pktType,
-		Length:  pktLen,
+		Length:  int32(bodyLen + 4),
 		Payload: payload,
 	}, nil
+}
+
+// WriteHeader writes a typed message header announcing a bodyLen-byte body.
+func WriteHeader(w io.Writer, pktType byte, bodyLen int) error {
+	var header [5]byte
+	header[0] = pktType
+	binary.BigEndian.PutUint32(header[1:], uint32(bodyLen+4))
+	_, err := w.Write(header[:])
+	return err
 }
 
 // payloadChunk bounds how much memory a message header alone can make Pyx

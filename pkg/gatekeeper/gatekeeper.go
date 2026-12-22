@@ -45,6 +45,21 @@ const (
 	HazardDropDatabaseOrSchema HazardType = "DROP_DATABASE_OR_SCHEMA"
 	HazardLockTimeoutDisabled  HazardType = "LOCK_TIMEOUT_DISABLED"
 	HazardLockTimeoutExceeded  HazardType = "LOCK_TIMEOUT_EXCEEDED"
+	HazardCopyProgram          HazardType = "COPY_PROGRAM"
+	HazardCopyServerFile       HazardType = "COPY_SERVER_FILE"
+)
+
+// CopyAction is the policy for one kind of server-side COPY.
+type CopyAction string
+
+const (
+	// CopyDeny reports a PANIC hazard, which strict mode blocks at every block_severity.
+	CopyDeny CopyAction = "deny"
+	// CopyWarn reports a WARNING hazard, which strict mode blocks only when
+	// block_severity is WARNING or NOTICE.
+	CopyWarn CopyAction = "warn"
+	// CopyAllow reports nothing.
+	CopyAllow CopyAction = "allow"
 )
 
 // Hazard describes an intercepted database anti-pattern.
@@ -80,6 +95,12 @@ type Policy struct {
 	MaxLockTimeout    string       `json:"max_lock_timeout,omitempty"`
 	DisabledRules     []HazardType `json:"disabled_rules,omitempty"`
 	AllowlistedTables []string     `json:"allowlisted_tables,omitempty"`
+	// CopyProgram covers COPY ... FROM/TO PROGRAM, which runs a shell command
+	// on the database server. Empty means deny.
+	CopyProgram CopyAction `json:"copy_program,omitempty"`
+	// CopyServerFile covers COPY ... FROM/TO 'file', which reads or writes a
+	// file on the database server. Empty means warn.
+	CopyServerFile CopyAction `json:"copy_server_file,omitempty"`
 }
 
 // DefaultPolicy returns the standard production policy for strict or audit mode.
@@ -115,6 +136,13 @@ func (p Policy) Validate() error {
 			return fmt.Errorf("invalid block_severity %q", p.BlockSeverity)
 		}
 	}
+	for name, a := range map[string]CopyAction{"copy_program": p.CopyProgram, "copy_server_file": p.CopyServerFile} {
+		switch CopyAction(strings.ToLower(string(a))) {
+		case "", CopyDeny, CopyWarn, CopyAllow:
+		default:
+			return fmt.Errorf("invalid %s %q: must be \"deny\", \"warn\" or \"allow\"", name, a)
+		}
+	}
 	if p.MaxLockTimeout != "" {
 		d, ok := ParsePGDuration(p.MaxLockTimeout)
 		if !ok || d <= 0 {
@@ -143,6 +171,8 @@ type Gatekeeper struct {
 	maxLockTimeout    time.Duration
 	disabledRules     map[HazardType]struct{}
 	allowlistedTables map[string]struct{}
+	copyProgram       CopyAction
+	copyServerFile    CopyAction
 }
 
 // New creates a Gatekeeper using the default policy for strict or audit mode.
@@ -179,7 +209,21 @@ func NewWithPolicy(p Policy) *Gatekeeper {
 		maxLockTimeout:    maxLT,
 		disabledRules:     disabled,
 		allowlistedTables: allowed,
+		copyProgram:       defaultCopyAction(p.CopyProgram, CopyDeny),
+		copyServerFile:    defaultCopyAction(p.CopyServerFile, CopyWarn),
 	}
+}
+
+func defaultCopyAction(a, def CopyAction) CopyAction {
+	switch CopyAction(strings.ToLower(string(a))) {
+	case CopyDeny:
+		return CopyDeny
+	case CopyWarn:
+		return CopyWarn
+	case CopyAllow:
+		return CopyAllow
+	}
+	return def
 }
 
 // Policy returns a copy of the active gatekeeper policy.
@@ -202,6 +246,7 @@ func (g *Gatekeeper) InspectWithSession(sql string, session *SessionState) []Haz
 	}
 
 	working := session.Clone()
+	working.BeginMessage(len(stmts))
 	var hazards []Hazard
 	for _, stmt := range stmts {
 		hazards = append(hazards, g.inspectStatement(stmt, working)...)
@@ -213,6 +258,7 @@ func (g *Gatekeeper) InspectWithSession(sql string, session *SessionState) []Haz
 func (g *Gatekeeper) BuildReport(sql, source string) InspectReport {
 	stmts := LexStatements(sql)
 	working := NewSessionState()
+	working.BeginMessage(len(stmts))
 	hazards := make([]Hazard, 0)
 	for _, stmt := range stmts {
 		hazards = append(hazards, g.inspectStatement(stmt, working)...)
@@ -386,8 +432,10 @@ func (g *Gatekeeper) inspectStatement(stmt Statement, session *SessionState) []H
 		g.inspectCreate(mainTokens, stmt, &hazards)
 	case "VACUUM":
 		g.inspectVacuum(mainTokens, stmt, &hazards)
-	case "UPDATE", "DELETE":
+	case "UPDATE", "DELETE", "MERGE":
 		g.inspectMutation(mainTokens, stmt, &hazards)
+	case "COPY":
+		g.inspectCopy(mainTokens, stmt, &hazards)
 	}
 
 	return hazards
@@ -873,6 +921,10 @@ func (g *Gatekeeper) inspectMutation(tokens []Token, stmt Statement, out *[]Haza
 			return
 		}
 		searchFrom = setIdx + 1
+
+	case "MERGE":
+		g.inspectMerge(tokens, stmt, out)
+		return
 
 	case "DELETE":
 		op = "DELETE"

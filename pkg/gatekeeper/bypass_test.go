@@ -27,7 +27,9 @@ func TestGatekeeperClosesLexerAndSessionBypasses(t *testing.T) {
 		{"set_config rolled back", "BEGIN; SELECT set_config('lock_timeout', '2s', false); ROLLBACK; TRUNCATE users", HazardTableLockDDL},
 		{"SET rolled back to savepoint", "BEGIN; SAVEPOINT s1; SET lock_timeout = '2s'; ROLLBACK TO SAVEPOINT s1; ALTER TABLE users ADD COLUMN x int", HazardTableLockDDL},
 		{"SET rolled back to savepoint without keyword", "BEGIN; SAVEPOINT s1; SET lock_timeout = '2s'; ROLLBACK TO s1; LOCK TABLE users", HazardTableLockDDL},
-		{"RESET rolled back keeps no timeout", "SET lock_timeout = 0; BEGIN; SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE users ADD COLUMN x int", HazardLockTimeoutDisabled},
+		// One message: the SET before BEGIN joins the block (implicit block), so
+		// ROLLBACK undoes it too and no lock_timeout is left.
+		{"SET before BEGIN rolled back", "SET lock_timeout = 0; BEGIN; SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE users ADD COLUMN x int", HazardTableLockDDL},
 	}
 	for _, tc := range cases {
 		block, h := gk.ShouldBlock(gk.Inspect(tc.sql))
@@ -44,7 +46,6 @@ func TestGatekeeperKeepsCommittedLockTimeout(t *testing.T) {
 		"BEGIN; SET lock_timeout = '2s'; COMMIT; ALTER TABLE users ADD COLUMN x int",
 		"BEGIN; SET lock_timeout = '2s'; END; ALTER TABLE users ADD COLUMN x int",
 		"BEGIN; SET lock_timeout = '2s'; ALTER TABLE users ADD COLUMN x int",
-		"SET lock_timeout = '2s'; BEGIN; ROLLBACK; ALTER TABLE users ADD COLUMN x int",
 		"BEGIN; SAVEPOINT s1; SET lock_timeout = '2s'; RELEASE SAVEPOINT s1; ALTER TABLE users ADD COLUMN x int",
 		"BEGIN; SAVEPOINT s1; SAVEPOINT s2; SET lock_timeout = '2s'; ROLLBACK TO s2; SET LOCAL lock_timeout = '1s'; ALTER TABLE users ADD COLUMN x int",
 		"BEGIN; SET lock_timeout = '2s'; SAVEPOINT s1; ROLLBACK TO SAVEPOINT s1; ALTER TABLE users ADD COLUMN x int",
@@ -53,6 +54,19 @@ func TestGatekeeperKeepsCommittedLockTimeout(t *testing.T) {
 		if block, h := gk.ShouldBlock(gk.Inspect(sql)); block {
 			t.Errorf("%q: unexpectedly blocked with %s", sql, h.Type)
 		}
+	}
+
+	// A SET committed in an earlier message survives a later BEGIN; ROLLBACK,
+	// and a disabled one is restored as disabled.
+	s := NewSessionState()
+	s.ApplySQL("SET lock_timeout = '2s'")
+	if block, h := gk.ShouldBlock(gk.InspectWithSession("BEGIN; ROLLBACK; ALTER TABLE users ADD COLUMN x int", s)); block {
+		t.Errorf("committed SET lost across BEGIN; ROLLBACK: %s", h.Type)
+	}
+	s = NewSessionState()
+	s.ApplySQL("SET lock_timeout = 0")
+	if block, h := gk.ShouldBlock(gk.InspectWithSession("BEGIN; SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE users ADD COLUMN x int", s)); !block || h.Type != HazardLockTimeoutDisabled {
+		t.Errorf("rolled-back SET over a disabled timeout: block=%v type=%q", block, h.Type)
 	}
 }
 

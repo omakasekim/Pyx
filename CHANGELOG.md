@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- `MERGE` is inspected under the bulk-mutation rule. `MERGE ... WHEN MATCHED THEN DELETE/UPDATE` with a tautological `ON` (`ON true`, `ON 1=1`, `... OR 1=1`) and no tautology-free `WHEN ... AND` filter, and `WHEN NOT MATCHED BY SOURCE THEN DELETE/UPDATE` with an always-false `ON` (`ON false`, `ON 1 = 0`), were passed and are now `UNQUALIFIED_BULK_MUTATION`. This covers `WITH ... MERGE`, `MERGE ... RETURNING` inside a CTE (nested `WITH` included), `EXPLAIN ANALYZE` and `PREPARE ... AS`. `CASE ... WHEN ... THEN ... END` inside `ON`, `AND` filters and `UPDATE SET` is not mistaken for a clause. Allowlisted tables apply to the `MERGE` target.
+- `COPY` policies. `COPY ... FROM/TO PROGRAM` is the new `COPY_PROGRAM` hazard (default `deny`: a `PANIC` hazard, blocked in strict mode at any `block_severity`). `COPY ... FROM/TO 'file'` (any string form, `E'...'` and `U&'...'` included) is the new `COPY_SERVER_FILE` hazard (default `warn`: a `WARNING` hazard). Configure with the policy keys `copy_program` / `copy_server_file` or the flags `--copy-program` / `--copy-server-file` (`deny`, `warn`, `allow`). `FROM STDIN` / `TO STDOUT` are not flagged, and the CopyIn/CopyOut sub-protocol keeps passing through, now covered by a proxy test.
+- `--max-backend-message` (default `1GiB`) and `Config.MaxBackendMessage`; `protocol.ReadPacketLimit`, `ReadHeader`, `ReadBody`, `WriteHeader`, `MaxMessageSize`, `MaxPreAuthMessageSize`.
+- `FuzzReadHeaderBody`; `FuzzInspect` has MERGE, COPY and implicit-block seeds and checks that bulk-mutation hazards always name a table and that non-COPY input never yields a COPY hazard (3.7M executions in 60 s, no failures).
+
+### Fixed
+- `COPY (DELETE FROM users RETURNING *) TO STDOUT` ran an unqualified delete that Pyx did not see. The query inside `COPY (...)` is now inspected like a CTE body.
+- A multi-statement simple query outside `BEGIN` runs as one implicit transaction, but Pyx treated its `ROLLBACK` as a no-op, so `SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE ...` passed although PostgreSQL rolled the `SET` back and ran the DDL with no lock timeout. `ROLLBACK`/`ABORT` in such a message now undo the `SET`s before them, `COMMIT` ends `SET LOCAL`, the statements after start a new implicit block, and a `BEGIN` later in the message pulls the earlier statements into its block (so a later `ROLLBACK` undoes them). This holds across messages in the proxy too.
+- Result rows over 64 MB dropped the connection: backend messages shared the 64 MB client cap. Backend messages now have their own cap (`--max-backend-message`, default 1 GiB), and bodies over 64 KiB that Pyx does not parse (`DataRow`, `CopyData`, ...) are streamed to the client instead of buffered. Relaying an 80 MB row allocates under 16 MB in the test (it previously closed the connection).
+
+### Changed
+- Before `AuthenticationOk`, client messages over 64 KiB are refused with SQLSTATE `08P01` instead of being read up to 64 MB and forwarded. PostgreSQL refuses authentication messages over 65535 bytes itself.
+- `SET lock_timeout = 0; BEGIN; SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE ...` sent as one message now reports `TABLE_LOCK_DDL` instead of `LOCK_TIMEOUT_DISABLED`, because the `SET ... = 0` joins the block and is rolled back too. It is blocked either way.
+
 ## [0.4.0] - 2026-12-22
 
 ### Fixed

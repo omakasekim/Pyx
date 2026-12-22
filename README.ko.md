@@ -23,8 +23,9 @@ Pyx는 순수 Go 표준 라이브러리만으로 PostgreSQL 3.0 프론트엔드/
 |    - lock_timeout 미설정 / 0 / 상한 초과 테이블 락 DDL 차단       |
 |    - 전체 테이블 리라이트 DDL (ALTER COLUMN TYPE, volatile DEFAULT)|
 |    - CONCURRENTLY 없는 인덱스 생성/삭제 및 VACUUM (FULL) 차단     |
-|    - WHERE 누락 및 항진(1=1, TRUE) 대규모 UPDATE / DELETE 차단    |
+|    - WHERE 누락 및 항진(1=1, TRUE) UPDATE / DELETE / MERGE 차단   |
 |    - DROP DATABASE / DROP SCHEMA CASCADE 차단                     |
+|    - COPY ... PROGRAM 및 서버 파일 COPY 정책                      |
 |                                                                   |
 | 3. 정책 집행 및 텔레메트리                                        |
 |    - Strict 모드: 네이티브 ErrorResponse('E') 합성 및 Sync 복구   |
@@ -39,6 +40,19 @@ PostgreSQL 데이터베이스 인스턴스 (:5432)
 ## 트랜잭션 단위 `lock_timeout` 추적 (0.4.0)
 
 Pyx는 PostgreSQL과 같은 범위로 `lock_timeout`을 추적합니다. `SET LOCAL`은 트랜잭션이 끝날 때까지 유지되고, `ROLLBACK`/`ABORT`는 트랜잭션 안에서 실행한 모든 `SET`을 되돌리며, `ROLLBACK TO SAVEPOINT`는 세이브포인트 이후의 `SET`만 되돌립니다. 이미 실패한 트랜잭션의 `COMMIT`은 롤백으로 처리합니다. `set_config('lock_timeout', ...)`도 같은 방식으로 추적합니다.
+
+`BEGIN` 없이 여러 문장을 담은 단순 쿼리는 하나의 암묵적 트랜잭션으로 실행되며(0.5.0), Pyx도 이를 그대로 모델링합니다. 그 안의 `ROLLBACK`/`ABORT`는 앞선 `SET`을 되돌리고(`SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE ...`은 차단), `COMMIT`은 `SET LOCAL`을 끝내며, 메시지 중간의 `BEGIN`은 앞선 문장들을 자신의 블록에 포함시킵니다.
+
+## MERGE와 COPY 검사 (0.5.0)
+
+- `MERGE ... WHEN MATCHED THEN DELETE/UPDATE`는 `ON`이 항진이고 `AND` 필터가 없으면, `WHEN NOT MATCHED BY SOURCE THEN DELETE/UPDATE`는 `ON`이 항상 거짓이면 `UNQUALIFIED_BULK_MUTATION`으로 차단합니다. CTE 안, `WITH ... MERGE`, `EXPLAIN ANALYZE`, `PREPARE ... AS`에서도 같습니다.
+- `COPY ... FROM/TO PROGRAM`은 `COPY_PROGRAM`(기본 `deny`, `PANIC`), 서버 파일 COPY는 `COPY_SERVER_FILE`(기본 `warn`, `WARNING`)로 보고합니다. 정책 키 `copy_program`/`copy_server_file`과 플래그 `--copy-program`/`--copy-server-file`에 `deny`·`warn`·`allow`를 지정합니다. `COPY (DELETE ... RETURNING *) TO STDOUT` 같은 쿼리도 검사합니다.
+- 허용된 `COPY ... FROM STDIN`/`TO STDOUT`의 CopyIn/CopyOut 하위 프로토콜은 그대로 통과합니다.
+
+## 메시지 크기 제한 (0.5.0)
+
+- `AuthenticationOk` 이전의 클라이언트 메시지는 64 KiB를 넘으면 SQLSTATE `08P01`로 거부합니다. 로그인 후 클라이언트 메시지 상한은 기존과 같은 64 MB입니다.
+- 백엔드에서 클라이언트로 가는 메시지 상한은 `--max-backend-message`(기본 `1GiB`)이며, 64 KiB를 넘는 `DataRow`·`CopyData`는 버퍼링하지 않고 스트리밍합니다.
 
 ## 로그인 검사 (0.3.0)
 
@@ -92,6 +106,7 @@ go test -v -race -cover ./...
 go test -run '^$' -bench . -benchmem ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzInspect -fuzztime 60s ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzReadPacket -fuzztime 30s ./pkg/protocol
+go test -run '^$' -fuzz FuzzReadHeaderBody -fuzztime 30s ./pkg/protocol
 python3 .github/scripts/repo_guard.py . --strict
 ```
 

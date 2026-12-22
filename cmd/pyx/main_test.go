@@ -124,3 +124,35 @@ func TestCLIInvalidFlags(t *testing.T) {
 		t.Fatalf("expected exit 2 on zero max-lock-timeout, got %d", code)
 	}
 }
+
+func TestCLICopyPolicyFlags(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--inspect", "COPY t FROM PROGRAM 'id'"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
+		t.Fatalf("COPY PROGRAM default: exit %d, want 1 (%s)", code, stdout.String())
+	}
+	stdout.Reset()
+	if code := run([]string{"--inspect", "COPY t FROM PROGRAM 'id'", "--copy-program", "allow"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("--copy-program allow: exit %d (%s)", code, stdout.String())
+	}
+	stdout.Reset()
+	if code := run([]string{"--inspect", "COPY t TO '/tmp/x'", "--copy-server-file", "deny"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
+		t.Fatalf("--copy-server-file deny: exit %d (%s)", code, stdout.String())
+	}
+	if code := run([]string{"--inspect", "SELECT 1", "--copy-program", "sometimes"}, strings.NewReader(""), &stdout, &stderr); code != 2 {
+		t.Fatalf("invalid --copy-program: exit %d, want 2", code)
+	}
+}
+
+func TestParseSize(t *testing.T) {
+	good := map[string]int{"1024": 1024, "64KiB": 64 << 10, "256MB": 256 << 20, "1GiB": 1 << 30, "1g": 1 << 30, "512k": 512 << 10}
+	for in, want := range good {
+		if got, err := parseSize(in); err != nil || got != want {
+			t.Errorf("parseSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "0", "-1", "abc", "1TB", "2g", "3GiB"} {
+		if _, err := parseSize(in); err == nil {
+			t.Errorf("parseSize(%q) accepted", in)
+		}
+	}
+}

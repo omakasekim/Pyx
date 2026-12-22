@@ -26,7 +26,18 @@ type Config struct {
 	Verbose     bool
 	AuditWriter io.Writer
 	MetricsAddr string
+	// MaxBackendMessage caps one backend-to-client message body in bytes.
+	// Zero means DefaultMaxBackendMessage. Large messages are streamed, not
+	// buffered, so the cap bounds wire framing, not memory.
+	MaxBackendMessage int
 }
+
+// DefaultMaxBackendMessage is 1 GiB, PostgreSQL's own limit on one value.
+const DefaultMaxBackendMessage = 1 << 30
+
+// streamThreshold is the body size above which a backend message Pyx does not
+// need to parse is copied to the client as it arrives.
+const streamThreshold = 64 << 10
 
 type Server struct {
 	cfg       Config
@@ -442,9 +453,46 @@ func (s *Server) handleHandshake(clientReader io.Reader, client, backend net.Con
 	return false, errors.New("too many startup negotiation requests")
 }
 
+// streamToClient relays a message body straight from the backend under the
+// client write lock, so injected packets cannot interleave with it.
+func (cs *connSession) streamToClient(client net.Conn, backendReader io.Reader, pktType byte, bodyLen int) error {
+	cs.clientWriteMu.Lock()
+	defer cs.clientWriteMu.Unlock()
+	if err := protocol.WriteHeader(client, pktType, bodyLen); err != nil {
+		return err
+	}
+	_, err := io.CopyN(client, backendReader, int64(bodyLen))
+	return err
+}
+
 func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, sess *connSession) error {
+	maxBody := s.cfg.MaxBackendMessage
+	if maxBody <= 0 {
+		maxBody = DefaultMaxBackendMessage
+	}
 	for {
-		pkt, err := protocol.ReadPacket(backendReader)
+		pktType, bodyLen, err := protocol.ReadHeader(backendReader)
+		if err == nil && bodyLen > maxBody {
+			err = fmt.Errorf("backend message %q of %d bytes exceeds --max-backend-message %d: %w", pktType, bodyLen, maxBody, protocol.ErrInvalidPacketLen)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		// Only Authentication and ReadyForQuery bodies are parsed; anything else
+		// large (DataRow, CopyData) is relayed without buffering.
+		if bodyLen > streamThreshold && pktType != protocol.BackendAuthentication && pktType != protocol.BackendReadyForQuery {
+			if pktType == protocol.BackendErrorResponse {
+				sess.markHeadPendingError()
+			}
+			if err := sess.streamToClient(client, backendReader, pktType, bodyLen); err != nil {
+				return err
+			}
+			continue
+		}
+		pkt, err := protocol.ReadBody(backendReader, pktType, bodyLen)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				return nil
@@ -506,7 +554,25 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 
 func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net.Conn, sess *connSession) error {
 	for {
-		pkt, err := protocol.ReadPacket(clientReader)
+		pktType, bodyLen, err := protocol.ReadHeader(clientReader)
+		if err == nil {
+			// The auth state is read after the header arrives: a client sends its
+			// next message only once it has seen AuthenticationOk.
+			limit := protocol.MaxMessageSize
+			if !sess.authenticated.Load() {
+				limit = protocol.MaxPreAuthMessageSize
+			}
+			if bodyLen > limit {
+				errPkt := protocol.BuildErrorResponse("FATAL", "08P01",
+					fmt.Sprintf("message of %d bytes exceeds the %d-byte limit", bodyLen, limit), "")
+				_ = sess.writeClientPackets(client, errPkt)
+				return fmt.Errorf("client message %q of %d bytes over limit %d: %w", pktType, bodyLen, limit, protocol.ErrInvalidPacketLen)
+			}
+		}
+		var pkt *protocol.Packet
+		if err == nil {
+			pkt, err = protocol.ReadBody(clientReader, pktType, bodyLen)
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				return nil

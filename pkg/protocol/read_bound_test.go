@@ -95,3 +95,59 @@ func FuzzStartupPacket(f *testing.F) {
 		}
 	})
 }
+
+func TestReadPacketLimit(t *testing.T) {
+	small := []byte("p\x00\x00\x00\x0bhunter\x00")
+	if p, err := ReadPacketLimit(bytes.NewReader(small), 7); err != nil || string(p.Payload) != "hunter\x00" {
+		t.Fatalf("7-byte body under a 7-byte limit: %v %+v", err, p)
+	}
+	if _, err := ReadPacketLimit(bytes.NewReader(small), 6); err != ErrInvalidPacketLen {
+		t.Fatalf("7-byte body over a 6-byte limit: err = %v", err)
+	}
+	var hdr [5]byte
+	hdr[0] = 'p'
+	binary.BigEndian.PutUint32(hdr[1:], MaxPreAuthMessageSize+5)
+	if _, err := ReadPacketLimit(bytes.NewReader(hdr[:]), MaxPreAuthMessageSize); err != ErrInvalidPacketLen {
+		t.Fatalf("over pre-auth limit: err = %v", err)
+	}
+	binary.BigEndian.PutUint32(hdr[1:], 0x80000000) // negative int32 length
+	if _, _, err := ReadHeader(bytes.NewReader(hdr[:])); err != ErrInvalidPacketLen {
+		t.Fatalf("negative length: err = %v", err)
+	}
+}
+
+// FuzzReadHeaderBody checks that the split header/body reader and the
+// streaming header writer agree with ReadPacket and Packet.WriteTo.
+func FuzzReadHeaderBody(f *testing.F) {
+	f.Add([]byte("Q\x00\x00\x00\x0dSELECT 1;\x00"), 64)
+	f.Add([]byte("d\x00\x00\x00\x04"), 0)
+	f.Add([]byte("D\x7f\xff\xff\xff"), 1<<20)
+	f.Fuzz(func(t *testing.T, data []byte, limit int) {
+		if limit < 0 {
+			limit = -limit
+		}
+		want, wantErr := ReadPacket(bytes.NewReader(data))
+		typ, n, err := ReadHeader(bytes.NewReader(data))
+		if err == nil && n <= MaxMessageSize {
+			got, gotErr := ReadBody(bytes.NewReader(data[5:]), typ, n)
+			if (gotErr == nil) != (wantErr == nil) {
+				t.Fatalf("ReadBody err %v, ReadPacket err %v", gotErr, wantErr)
+			}
+			if gotErr == nil && (got.Type != want.Type || got.Length != want.Length || !bytes.Equal(got.Payload, want.Payload)) {
+				t.Fatalf("ReadBody %+v != ReadPacket %+v", got, want)
+			}
+		}
+		if p, err := ReadPacketLimit(bytes.NewReader(data), limit); err == nil && p.Type != 0 { // Type 0 means a startup packet to WriteTo
+			if len(p.Payload) > limit {
+				t.Fatalf("ReadPacketLimit(%d) returned %d bytes", limit, len(p.Payload))
+			}
+			var a, b bytes.Buffer
+			_, _ = p.WriteTo(&a)
+			_ = WriteHeader(&b, p.Type, len(p.Payload))
+			b.Write(p.Payload)
+			if !bytes.Equal(a.Bytes(), b.Bytes()) {
+				t.Fatalf("WriteHeader framing differs from WriteTo")
+			}
+		}
+	})
+}

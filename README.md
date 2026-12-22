@@ -21,8 +21,9 @@ Application / Service
 |    - Table-locking DDL without bounded lock_timeout               |
 |    - Full table-rewrite DDL (ALTER COLUMN TYPE, volatile DEFAULT) |
 |    - Non-concurrent index creation / drops & VACUUM (FULL)        |
-|    - Unqualified & tautological bulk UPDATE / DELETE mutations    |
+|    - Unqualified & tautological bulk UPDATE / DELETE / MERGE      |
 |    - Destructive DROP DATABASE / DROP SCHEMA CASCADE              |
+|    - COPY ... PROGRAM and COPY to or from server files            |
 |                                                                   |
 | 3. Enforcement & Telemetry                                        |
 |    - Mode Strict: Synthesize ErrorResponse ('E') & Sync recovery  |
@@ -68,12 +69,24 @@ Pyx provides two operational modes to fit both CI staging pipelines and high-thr
 | `NON_CONCURRENT_INDEX` | `CREATE [UNIQUE] INDEX` without `CONCURRENTLY` | `ERROR` | `54000` | Use `CREATE [UNIQUE] INDEX CONCURRENTLY` |
 | `NON_CONCURRENT_DROP_INDEX` | `DROP INDEX` without `CONCURRENTLY` | `WARNING` | `54000` | Use `DROP INDEX CONCURRENTLY` |
 | `VACUUM_FULL` | `VACUUM FULL` and `VACUUM (FULL ...)` | `ERROR` | `55P03` | Use standard `VACUUM` or `pg_repack` |
-| `UNQUALIFIED_BULK_MUTATION` | `UPDATE`/`DELETE` (including aliases, `ONLY`, writable CTEs, `EXPLAIN ANALYZE` and `PREPARE ... AS` wrappers) with missing or tautological `WHERE` (`TRUE`, `1=1`, `'a'='a'`, `... OR 1=1`) | `ERROR` | `54000` | Supply a selective row-filtering `WHERE` predicate |
+| `UNQUALIFIED_BULK_MUTATION` | `UPDATE`/`DELETE` (including aliases, `ONLY`, writable CTEs, `COPY (...) TO`, `EXPLAIN ANALYZE` and `PREPARE ... AS` wrappers) with missing or tautological `WHERE` (`TRUE`, `1=1`, `'a'='a'`, `... OR 1=1`); `MERGE ... WHEN MATCHED THEN DELETE/UPDATE` with a tautological `ON` and no `AND` filter, or `WHEN NOT MATCHED BY SOURCE THEN DELETE/UPDATE` with an always-false `ON` (same wrappers and CTE positions) | `ERROR` | `54000` | Supply a selective row-filtering `WHERE` predicate, `ON` condition or `WHEN ... AND` filter |
 | `DROP_DATABASE_OR_SCHEMA` | `DROP DATABASE`, `DROP SCHEMA ... CASCADE` | `PANIC` (wire `ERROR`) | `42501` | Execute via controlled administrative runbooks |
+| `COPY_PROGRAM` | `COPY ... FROM PROGRAM` / `COPY ... TO PROGRAM` (runs a shell command on the database server) | `PANIC` by default (`copy_program`) | `42501` | Stream through the client: `COPY ... FROM STDIN` / `TO STDOUT` (psql `\copy`) |
+| `COPY_SERVER_FILE` | `COPY ... FROM 'file'` / `COPY ... TO 'file'` (reads or writes the server's file system) | `WARNING` by default (`copy_server_file`) | `42501` | Stream through the client: `COPY ... FROM STDIN` / `TO STDOUT` (psql `\copy`) |
+
+`COPY ... FROM STDIN` and `COPY ... TO STDOUT` are not flagged, and their CopyIn/CopyOut sub-protocol (`CopyData`, `CopyDone`, `CopyFail`) passes through unchanged. The COPY policies take `deny` (a `PANIC` hazard, blocked in strict mode at every `block_severity`), `warn` (a `WARNING` hazard, blocked only when `block_severity` is `WARNING` or `NOTICE`) or `allow` (no hazard).
 
 ## Transaction-Aware `lock_timeout` Tracking
 
 Pyx follows `lock_timeout` the way PostgreSQL scopes it: `SET LOCAL` lasts until the transaction ends, `ROLLBACK`/`ABORT` undo every `SET` made inside the transaction, `ROLLBACK TO SAVEPOINT` undoes the ones made after the savepoint, and `COMMIT` of an aborted transaction is a rollback. `set_config('lock_timeout', ...)` is tracked the same way.
+
+A simple query with several statements and no `BEGIN` runs as one implicit transaction, and Pyx models it the same way: a `ROLLBACK` or `ABORT` inside it undoes the `SET`s before it (`SET lock_timeout = '2s'; ROLLBACK; ALTER TABLE ...` is flagged), `COMMIT` ends a `SET LOCAL`, and a `BEGIN` later in the message pulls the earlier statements into its block, so a later `ROLLBACK` undoes them too. `--inspect` and `--inspect-file` read their input as one such message.
+
+## Message Size Limits
+
+- Before the backend sends `AuthenticationOk`, client messages over 64 KiB are refused with SQLSTATE `08P01` and the connection is closed. PostgreSQL itself refuses authentication messages over 65535 bytes.
+- After login, client messages are capped at 64 MB, as before.
+- Backend-to-client messages are capped by `--max-backend-message` (default `1GiB`, PostgreSQL's own limit on one value). Bodies over 64 KiB that Pyx does not need to parse, such as large `DataRow` and `CopyData` messages, are streamed to the client as they arrive instead of being buffered, so a large result row costs Pyx a copy buffer, not its size.
 
 ## Login Checks
 
@@ -101,7 +114,10 @@ Start Pyx listening on port 5433, forwarding traffic to PostgreSQL on 5432:
   --max-lock-timeout 5s \
   --audit-log /var/log/pyx-audit.ndjson \
   --metrics-addr 127.0.0.1:9090 \
-  --report-json /var/log/pyx-summary.json
+  --report-json /var/log/pyx-summary.json \
+  --max-backend-message 1GiB \
+  --copy-program deny \
+  --copy-server-file warn
 
 # Audit telemetry mode
 ./bin/pyx --listen :5433 --target localhost:5432 --mode audit --audit-log -
@@ -121,13 +137,17 @@ cat migration.sql | ./bin/pyx --inspect-file - --policy policy.json --format jso
 ```
 
 ### Policy Configuration (`--policy`)
+`--copy-program` and `--copy-server-file` override the policy file. The table allowlist applies to `MERGE` targets but not to COPY policies.
+
 ```json
 {
   "strict_mode": true,
   "block_severity": "ERROR",
   "max_lock_timeout": "5s",
   "disabled_rules": ["NON_CONCURRENT_DROP_INDEX"],
-  "allowlisted_tables": ["scratch_imports", "staging.temp_events"]
+  "allowlisted_tables": ["scratch_imports", "staging.temp_events"],
+  "copy_program": "deny",
+  "copy_server_file": "warn"
 }
 ```
 
@@ -143,6 +163,7 @@ go test -v -race -cover ./...
 go test -run '^$' -bench . -benchmem ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzInspect -fuzztime 60s ./pkg/gatekeeper
 go test -run '^$' -fuzz FuzzReadPacket -fuzztime 30s ./pkg/protocol
+go test -run '^$' -fuzz FuzzReadHeaderBody -fuzztime 30s ./pkg/protocol
 go build ./...
 python3 .github/scripts/repo_guard.py . --strict
 ```
