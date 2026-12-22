@@ -43,6 +43,7 @@ type Server struct {
 	gk        *gatekeeper.Gatekeeper
 	collector *metricsCollector
 	audit     *auditLogger
+	funcAllow *functionAllowlist
 
 	mu              sync.Mutex
 	listener        net.Listener
@@ -67,6 +68,7 @@ func NewServer(cfg Config) *Server {
 		gk:         gatekeeper.NewWithPolicy(pol),
 		collector:  newMetricsCollector(pol.StrictMode),
 		audit:      newAuditLogger(cfg.AuditWriter),
+		funcAllow:  newFunctionAllowlist(pol.AllowFunctionCalls),
 		conns:      make(map[net.Conn]struct{}),
 		readyCh:    make(chan struct{}),
 		shutdownCh: make(chan struct{}),
@@ -308,6 +310,7 @@ func (s *Server) handleConnection(client net.Conn) {
 
 	go func() {
 		defer wg.Done()
+		defer close(sess.backendGone)
 		errCh <- s.pumpBackendToClient(backendReader, client, sess)
 	}()
 
@@ -392,6 +395,15 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 			}
 			return err
 		}
+		if lk := sess.headLookup(); lk != nil && lookupMessage(pktType) {
+			if err := sess.consumeLookup(lk, backendReader, pktType, bodyLen); err != nil {
+				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+					return nil
+				}
+				return err
+			}
+			continue
+		}
 		sess.noteResponse(pktType)
 		// Only Authentication and ReadyForQuery bodies are parsed; anything else
 		// large (DataRow, CopyData) is relayed without buffering.
@@ -416,6 +428,9 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 		}
 
 		if pkt.Type == protocol.BackendReadyForQuery {
+			if sess.authenticated.Load() {
+				sess.startupDone.Store(true)
+			}
 			if err := s.relayReadyForQuery(client, sess, pkt); err != nil {
 				return err
 			}
@@ -765,10 +780,14 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			}
 
 		case msgFunctionCall:
+			// After an extended-protocol error PostgreSQL ignores every
+			// message until Sync, a FunctionCall included.
+			if sess.skipUntilSync {
+				continue
+			}
 			// The backend answers a FunctionCall with ReadyForQuery.
-			sess.forwardSync(nil)
-			if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
-				return writeErr
+			if err := s.handleFunctionCall(client, backend, sess, pkt); err != nil {
+				return err
 			}
 
 		default:

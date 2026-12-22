@@ -31,6 +31,9 @@ type pendingQuery struct {
 	failAt int
 	// deferredErr is a Pyx refusal sent to the client just before ReadyForQuery.
 	deferredErr *gatekeeper.Hazard
+	// lookup, when set, marks Pyx's own catalog query, whose answer the
+	// backend pump consumes instead of relaying.
+	lookup *catalogLookup
 }
 
 type portalInfo struct {
@@ -47,6 +50,12 @@ type connSession struct {
 	// clientWriteMu orders every write to the client. It is taken before stateMu.
 	clientWriteMu sync.Mutex
 	authenticated atomic.Bool
+	// startupDone is set at the first ReadyForQuery after login.
+	startupDone atomic.Bool
+	// lookupsQueued counts catalog lookups in pending.
+	lookupsQueued atomic.Int32
+	// backendGone is closed when the backend pump returns.
+	backendGone chan struct{}
 
 	stateMu  sync.Mutex
 	txStatus byte
@@ -67,6 +76,9 @@ type connSession struct {
 	extendedForwarded bool
 	answeredDirect    bool
 	deferredErr       *gatekeeper.Hazard
+	// funcs maps the OIDs of allowlisted FunctionCall targets to their
+	// names; nil until the first FunctionCall looks them up.
+	funcs map[uint32]string
 }
 
 func newConnSession(clientAddr string) *connSession {
@@ -78,6 +90,7 @@ func newConnSession(clientAddr string) *connSession {
 		open:          &pendingQuery{},
 		preparedStmts: make(map[string]string),
 		portals:       make(map[string]portalInfo),
+		backendGone:   make(chan struct{}),
 	}
 }
 
@@ -235,7 +248,9 @@ func (cs *connSession) settleLocked(txStatus byte, statusOK bool) *pendingQuery 
 	}
 	cur := st.Clone()
 	for _, q := range cs.pending {
-		replay(cur, q)
+		if q.lookup == nil {
+			replay(cur, q)
+		}
 		q.after = cur.Clone()
 	}
 	for _, seg := range cs.open.segs {

@@ -156,3 +156,14 @@ func TestParseSize(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIAllowFunctionCallFlag(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"--inspect", "SELECT 1", "--allow-function-call", "app.my_func, other_func"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
+		t.Fatalf("valid --allow-function-call: exit %d (%s)", code, stderr.String())
+	}
+	stderr.Reset()
+	if code := run([]string{"--inspect", "SELECT 1", "--allow-function-call", "a.b.c"}, strings.NewReader(""), &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "allow_function_calls") {
+		t.Fatalf("invalid --allow-function-call: exit %d (%s), want 2", code, stderr.String())
+	}
+}

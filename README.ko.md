@@ -55,6 +55,14 @@ Pyx는 PostgreSQL과 같은 범위로 `lock_timeout`을 추적합니다. `SET LO
 - `COPY ... FROM/TO PROGRAM`은 `COPY_PROGRAM`(기본 `deny`, `PANIC`), 서버 파일 COPY는 `COPY_SERVER_FILE`(기본 `warn`, `WARNING`)로 보고합니다. 정책 키 `copy_program`/`copy_server_file`과 플래그 `--copy-program`/`--copy-server-file`에 `deny`·`warn`·`allow`를 지정합니다. `COPY (DELETE ... RETURNING *) TO STDOUT` 같은 쿼리도 검사합니다.
 - 허용된 `COPY ... FROM STDIN`/`TO STDOUT`의 CopyIn/CopyOut 하위 프로토콜은 그대로 통과합니다.
 
+## FunctionCall 허용 목록 (0.7.0)
+
+레거시 `FunctionCall` 메시지(`'F'`)는 SQL 없이 OID로 함수를 실행하므로 Pyx가 검사할 수 없습니다. 0.7.0 이전에는 `set_config('lock_timeout', '0', false)`를 `FunctionCall`로 호출하면 Pyx가 `SET`을 보지 못한 채 서버의 `lock_timeout`이 바뀌었습니다. 0.7.0부터 Pyx는 libpq와 드라이버가 이 방식으로 호출하는 대용량 객체 함수(`pg_catalog.lo_open`, `lo_close`, `loread`, `lowrite`, `lo_lseek`, `lo_lseek64`, `lo_creat`, `lo_create`, `lo_tell`, `lo_tell64`, `lo_truncate`, `lo_truncate64`, `lo_unlink`)와 정책에 지정한 함수만 전달합니다. 그 밖의 `FunctionCall`, 잘못된 형식의 메시지, 알 수 없는 OID는 엄격·감사 모드 모두에서 `ERROR` SQLSTATE `42501`로 거부하고, 로그와 감사 기록(`"protocol_msg": "FunctionCall"`, `BLOCK`)에 남기며 `/metrics`에 `FUNCTION_CALL_DENIED`로 집계합니다. SQL로 쓰는 대용량 객체(pgx `LargeObjects`, `SELECT lo_open(...)`)는 일반 쿼리이므로 영향이 없습니다.
+
+OID는 서버에서 직접 알아냅니다. 연결의 첫 `FunctionCall`에서 허용 목록의 이름으로 `pg_catalog.pg_proc`(`pg_namespace` 조인)를 조회하고(연결당 한 번, 이미 대기 중인 작업 뒤에서 실행하며 응답은 클라이언트에 보내지 않음), 이후 각 호출의 OID를 서버가 알려준 스키마·이름과 대조합니다. OID를 하드코딩하지 않는 이유: 내장 대용량 객체 함수의 OID는 PostgreSQL 16과 17에서 같지만 libpq도 이름으로 조회하며, 정책으로 추가한 함수의 OID는 데이터베이스마다 다릅니다. 조회가 실패하면(이미 중단된 트랜잭션 안 등) 호출을 거부하고 다음 `FunctionCall`에서 다시 조회합니다. 조회 전에 `Sync`로 끝나지 않은 확장 쿼리 배치 안에서 보낸 `FunctionCall`은 거부합니다.
+
+정책 키 `allow_function_calls` 또는 `--allow-function-call`(쉼표로 구분, 정책 파일 목록에 추가)로 함수를 더 허용할 수 있습니다. 항목은 `schema.name` 또는 모든 스키마에서 그 이름과 일치하는 `name`이며, 따옴표 없는 식별자만 허용합니다. 허용한 함수가 하는 일은 Pyx가 검사하지 않습니다.
+
 ## 메시지 크기 제한 (0.5.0)
 
 - `AuthenticationOk` 이전의 클라이언트 메시지는 64 KiB를 넘으면 SQLSTATE `08P01`로 거부합니다. 로그인 후 클라이언트 메시지 상한은 64 MB이며, `CopyData`만 PostgreSQL과 같은 1 GiB까지 허용합니다. 64 KiB를 넘는 `CopyData`는 버퍼링하지 않고 서버로 스트리밍합니다(0.6.0): 60 MB 메시지 하나에 122 MB를 할당하던 것이 65 KiB로 줄었고, 연결을 끊던 80 MB 메시지는 76 KiB로 통과합니다.
@@ -119,7 +127,7 @@ python3 .github/scripts/repo_guard.py . --strict
 
 ### PostgreSQL 종단 간 테스트 (0.6.0)
 
-`e2e/`는 별도 Go 모듈(프록시 본체는 의존성 없음)로, 실제 서버 앞에 Pyx를 띄우고 pgx와 (`PATH`에 있으면) psql로 검사합니다. 두 프로토콜의 허용·차단 문장, `MERGE`, 텍스트·바이너리 `COPY FROM STDIN`/`TO STDOUT` 왕복, `COPY ... PROGRAM` 차단, 다중 문장 쿼리와 파이프라인의 암묵적 트랜잭션(서버의 `SHOW lock_timeout`과 대조), 실행 중인 쿼리 뒤에 놓인 거부의 응답 순서, 80 MB 결과 행, 80 MB `CopyData`, 인증 전 크기 제한, 서버가 수직 탭을 어떻게 처리하는지를 다룹니다. CI는 PostgreSQL 16과 17에서 실행합니다. PostgreSQL 17은 `\v`를 공백으로 처리하지만(`DROP\vTABLE t` 실행), 16은 구문 오류로 거부합니다. Pyx는 공백으로 처리하므로 17과 일치하고, 16에서는 서버가 어차피 실행하지 않을 문장만 거부합니다.
+`e2e/`는 별도 Go 모듈(프록시 본체는 의존성 없음)로, 실제 서버 앞에 Pyx를 띄우고 pgx와 (`PATH`에 있으면) psql로 검사합니다. 두 프로토콜의 허용·차단 문장, `MERGE`, 텍스트·바이너리 `COPY FROM STDIN`/`TO STDOUT` 왕복, `COPY ... PROGRAM` 차단, 다중 문장 쿼리와 파이프라인의 암묵적 트랜잭션(서버의 `SHOW lock_timeout`과 대조), 실행 중인 쿼리 뒤에 놓인 거부의 응답 순서, 80 MB 결과 행, 80 MB `CopyData`, 인증 전 크기 제한, 서버가 수직 탭을 어떻게 처리하는지, pgx 대용량 객체, libpq 방식의 대용량 객체 `FunctionCall`, `set_config`와 알 수 없는 OID에 대한 `FunctionCall` 거부를 다룹니다. CI는 PostgreSQL 16과 17에서 실행합니다. PostgreSQL 17은 `\v`를 공백으로 처리하지만(`DROP\vTABLE t` 실행), 16은 구문 오류로 거부합니다. Pyx는 공백으로 처리하므로 17과 일치하고, 16에서는 서버가 어차피 실행하지 않을 문장만 거부합니다.
 
 ```bash
 docker run -d --name pyx-pg -e POSTGRES_USER=pyx -e POSTGRES_PASSWORD=pyx-e2e -e POSTGRES_DB=pyx -p 127.0.0.1:5432:5432 postgres:17

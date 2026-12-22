@@ -16,7 +16,7 @@ import (
 	"github.com/omakasekim/Pyx/pkg/proxy"
 )
 
-const Version = "0.6.1"
+const Version = "0.7.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -40,6 +40,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	maxBackendMessage := fs.String("max-backend-message", "1GiB", "Largest backend-to-client message relayed (bytes, or with KiB/MiB/GiB suffix); larger ones are streamed, not buffered")
 	copyProgram := fs.String("copy-program", "", "Policy for COPY ... FROM/TO PROGRAM: deny (default), warn or allow")
 	copyServerFile := fs.String("copy-server-file", "", "Policy for COPY ... FROM/TO a server file: deny, warn (default) or allow")
+	allowFunctionCall := fs.String("allow-function-call", "", "Comma-separated functions (name or schema.name) clients may call with the FunctionCall message, besides the large-object functions")
 	verbose := fs.Bool("verbose", true, "Enable detailed wire interception logs")
 	showVersion := fs.Bool("version", false, "Print Pyx version and exit")
 
@@ -88,6 +89,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if *copyServerFile != "" {
 		pol.CopyServerFile = gatekeeper.CopyAction(strings.ToLower(*copyServerFile))
+	}
+	for _, fn := range strings.Split(*allowFunctionCall, ",") {
+		if fn = strings.TrimSpace(fn); fn != "" {
+			pol.AllowFunctionCalls = append(pol.AllowFunctionCalls, fn)
+		}
 	}
 	maxBackend, err := parseSize(*maxBackendMessage)
 	if err != nil {

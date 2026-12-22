@@ -192,3 +192,16 @@ func TestImplicitTransactionBlock(t *testing.T) {
 		t.Errorf("ROLLBACK kept SET LOCAL made before BEGIN in the same message")
 	}
 }
+
+func TestAllowFunctionCallsValidation(t *testing.T) {
+	for _, ok := range [][]string{nil, {"my_func"}, {"app.my_func", "pg_catalog.pg_sleep", "f$1"}} {
+		if err := (Policy{AllowFunctionCalls: ok}).Validate(); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "a.b.c", "x'); DROP TABLE t; --", "1abc", "app.", ".f", "f()", "\"Quoted\""} {
+		if err := (Policy{AllowFunctionCalls: []string{bad}}).Validate(); err == nil {
+			t.Errorf("%q: want a validation error", bad)
+		}
+	}
+}

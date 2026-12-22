@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-22
+
+### Security
+- The wire-protocol `FunctionCall` message (`'F'`) was forwarded unchecked, so a client could run any function by OID without SQL text for Pyx to inspect. A `FunctionCall` to `set_config('lock_timeout', '0', false)` disabled the server's lock timeout without Pyx seeing a `SET` (the e2e test failed on 0.6.1 against PostgreSQL 16 and 17). Pyx now forwards a `FunctionCall` only for the large-object functions libpq and drivers call this way (`lo_open`, `lo_close`, `loread`, `lowrite`, `lo_lseek`, `lo_lseek64`, `lo_creat`, `lo_create`, `lo_tell`, `lo_tell64`, `lo_truncate`, `lo_truncate64`, `lo_unlink` in `pg_catalog`) and for functions the policy allows. Any other target, an unknown OID and a malformed message get `ERROR` SQLSTATE `42501` in strict and audit mode alike, a `[pyx-blocked]` log line, a `BLOCK` audit event with `"protocol_msg": "FunctionCall"`, and the new `FUNCTION_CALL_DENIED` hazard count in `/metrics`. Before, an unknown OID reached the server and came back as its `42883`.
+
+### Added
+- OIDs are resolved by name per backend connection, not hardcoded: on a connection's first `FunctionCall` Pyx queries `pg_catalog.pg_proc` joined to `pg_namespace` for the allowlisted names, queued behind any work already sent and with its answer kept from the client, and then matches each call's OID to the schema and name the server reported (a `public.lo_open` stays refused). A failed lookup refuses the call and is retried on the next one. The built-in large-object OIDs are the same on PostgreSQL 16 and 17 (`lo_open` 952 ... `lo_truncate64` 3172), but libpq itself resolves them by name and policy-added functions have per-database OIDs.
+- Policy key `allow_function_calls` and flag `--allow-function-call` (comma-separated, added to the policy list): extra `FunctionCall` targets as `schema.name`, or a bare `name` in any schema. Entries must be unquoted identifiers.
+- `proxy.LargeObjectFunctions` and `gatekeeper.HazardFunctionCallDenied`.
+- Tests: proxy tests for the allowlist in both modes, a policy-added function, a same-named function in another schema, a failed lookup, and a `FunctionCall` pipelined behind a query; e2e tests against PostgreSQL 16 and 17 for pgx's large-object API (1.1 MB write, read back, seek, tell, truncate, unlink), libpq-style large-object `FunctionCall`s inside a transaction, a refused `set_config(lock_timeout)` `FunctionCall` (the server keeps `2s`) and a refused unknown OID.
+
 ## [0.6.1] - 2026-12-22
 
 ### Fixed

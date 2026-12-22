@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +48,10 @@ const (
 	HazardLockTimeoutExceeded  HazardType = "LOCK_TIMEOUT_EXCEEDED"
 	HazardCopyProgram          HazardType = "COPY_PROGRAM"
 	HazardCopyServerFile       HazardType = "COPY_SERVER_FILE"
+	// HazardFunctionCallDenied is a wire-protocol FunctionCall ('F') message
+	// for a function outside the FunctionCall allowlist. It is refused in
+	// every mode.
+	HazardFunctionCallDenied HazardType = "FUNCTION_CALL_DENIED"
 )
 
 // CopyAction is the policy for one kind of server-side COPY.
@@ -101,7 +106,14 @@ type Policy struct {
 	// CopyServerFile covers COPY ... FROM/TO 'file', which reads or writes a
 	// file on the database server. Empty means warn.
 	CopyServerFile CopyAction `json:"copy_server_file,omitempty"`
+	// AllowFunctionCalls names functions, besides the large-object ones, that
+	// clients may call with the wire-protocol FunctionCall message: "schema.name",
+	// or a bare "name" for a function of that name in any schema.
+	AllowFunctionCalls []string `json:"allow_function_calls,omitempty"`
 }
+
+// functionNameRE matches "name" or "schema.name" made of unquoted identifiers.
+var functionNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$`)
 
 // DefaultPolicy returns the standard production policy for strict or audit mode.
 func DefaultPolicy(strict bool) Policy {
@@ -141,6 +153,11 @@ func (p Policy) Validate() error {
 		case "", CopyDeny, CopyWarn, CopyAllow:
 		default:
 			return fmt.Errorf("invalid %s %q: must be \"deny\", \"warn\" or \"allow\"", name, a)
+		}
+	}
+	for _, fn := range p.AllowFunctionCalls {
+		if !functionNameRE.MatchString(fn) {
+			return fmt.Errorf("invalid allow_function_calls entry %q: must be \"name\" or \"schema.name\" of unquoted identifiers", fn)
 		}
 	}
 	if p.MaxLockTimeout != "" {
