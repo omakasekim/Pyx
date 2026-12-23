@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Unknown keys and rule names in a policy file are errors instead of being ignored.
+- `--help` exits with 0, and extra arguments are an error.
 - README: removed the unmeasured latency claim and the list of untested drivers; added what Pyx cannot see.
 
 ## [0.7.0] - 2026-12-22

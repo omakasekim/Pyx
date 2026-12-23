@@ -167,3 +167,32 @@ func TestCLIAllowFunctionCallFlag(t *testing.T) {
 		t.Fatalf("invalid --allow-function-call: exit %d (%s), want 2", code, stderr.String())
 	}
 }
+
+func TestHelpAndExtraArguments(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--help"}, nil, &out, &errOut); code != 0 {
+		t.Errorf("--help: exit %d", code)
+	}
+	if code := run([]string{"--inspect", "SELECT 1", "DROP TABLE t"}, nil, &out, &errOut); code != 2 {
+		t.Errorf("extra argument: exit %d, want 2", code)
+	}
+}
+
+func TestReportFileIsReplacedWhole(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "r.json")
+	for _, want := range []string{"first, longer", "second"} {
+		if err := writeFileAtomic(path, []byte(want)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(path); string(got) != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "missing", "r.json"), nil); err == nil {
+		t.Error("write into a missing folder succeeded")
+	}
+	if left, _ := os.ReadDir(dir); len(left) != 1 {
+		t.Errorf("temporary files left behind: %v", left)
+	}
+}
