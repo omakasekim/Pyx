@@ -7,6 +7,8 @@ import (
 
 var fuzzSeeds = []string{
 	"ALTER TABLE users ADD COLUMN phone VARCHAR(20);",
+	"REINDEX (",
+	"DO $$ <<l>> BEGIN IF a THEN EXECUTE format('DROP TABLE %I', x); ELSE PERFORM set_config('lock_timeout', E'\\x30', true); END IF; END $$ LANGUAGE plpgsql",
 	"BEGIN; SET LOCAL lock_timeout = '2s'; ALTER TABLE t ADD c int; COMMIT;",
 	"WITH a AS (DELETE FROM t RETURNING *) SELECT * FROM a",
 	"DELETE FROM t WHERE 1=1 OR 'a'='a'",

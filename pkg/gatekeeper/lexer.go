@@ -1,10 +1,10 @@
 package gatekeeper
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // TokenKind classifies lexical tokens extracted from PostgreSQL SQL input.
@@ -108,7 +108,8 @@ func lexTokens(sql string) []Token {
 		// Single-line comment: -- ... \n
 		if ch == '-' && i+1 < n && sql[i+1] == '-' {
 			i += 2
-			for i < n && sql[i] != '\n' {
+			// PostgreSQL ends a line comment at a carriage return too.
+			for i < n && sql[i] != '\n' && sql[i] != '\r' {
 				i++
 			}
 			continue
@@ -150,12 +151,10 @@ func lexTokens(sql string) []Token {
 					line++
 				}
 				if c == '\\' && i+1 < n {
-					next := sql[i+1]
-					if next == '\n' {
+					if sql[i+1] == '\n' {
 						line++
 					}
-					sb.WriteByte(next)
-					i += 2
+					i += unescape(sql[i:], &sb)
 					continue
 				}
 				if c == '\'' {
@@ -165,6 +164,11 @@ func lexTokens(sql string) []Token {
 						continue
 					}
 					i++
+					if skip, lines := stringContinuation(sql[i:]); skip > 0 {
+						i += skip
+						line += lines
+						continue
+					}
 					break
 				}
 				sb.WriteByte(c)
@@ -192,6 +196,11 @@ func lexTokens(sql string) []Token {
 						continue
 					}
 					i++
+					if skip, lines := stringContinuation(sql[i:]); skip > 0 {
+						i += skip
+						line += lines
+						continue
+					}
 					break
 				}
 				sb.WriteByte(c)
@@ -307,6 +316,19 @@ func lexTokens(sql string) []Token {
 					i++
 				}
 			}
+			// Exponent: 1e3, 2.5E-1
+			if i < n && (sql[i] == 'e' || sql[i] == 'E') {
+				j := i + 1
+				if j < n && (sql[j] == '+' || sql[j] == '-') {
+					j++
+				}
+				if j < n && isASCIIDigit(sql[j]) {
+					for j < n && isASCIIDigit(sql[j]) {
+						j++
+					}
+					i = j
+				}
+			}
 			raw := sql[start:i]
 			tokens = append(tokens, Token{Kind: TokNumber, Raw: raw, Upper: raw, Line: line})
 			continue
@@ -342,6 +364,86 @@ func lexTokens(sql string) []Token {
 	}
 
 	return tokens
+}
+
+// unescape decodes the backslash escape at the start of s (which holds at least
+// two bytes) as PostgreSQL's E'...' strings do, and returns its length.
+func unescape(s string, sb *strings.Builder) int {
+	digits := func(from, max, base int) (uint32, int) {
+		end := from
+		for end < len(s) && end-from < max {
+			if _, err := strconv.ParseUint(s[end:end+1], base, 8); err != nil {
+				break
+			}
+			end++
+		}
+		v, _ := strconv.ParseUint(s[from:end], base, 32)
+		return uint32(v), end
+	}
+	switch c := s[1]; c {
+	case 'b':
+		sb.WriteByte('\b')
+	case 'f':
+		sb.WriteByte('\f')
+	case 'n':
+		sb.WriteByte('\n')
+	case 'r':
+		sb.WriteByte('\r')
+	case 't':
+		sb.WriteByte('\t')
+	case '0', '1', '2', '3', '4', '5', '6', '7':
+		v, end := digits(1, 3, 8)
+		sb.WriteByte(byte(v))
+		return end
+	case 'x':
+		if v, end := digits(2, 2, 16); end > 2 {
+			sb.WriteByte(byte(v))
+			return end
+		}
+		sb.WriteByte(c)
+	case 'u', 'U':
+		want := 4
+		if c == 'U' {
+			want = 8
+		}
+		if v, end := digits(2, want, 16); end == 2+want {
+			sb.WriteRune(rune(v))
+			return end
+		}
+		sb.WriteByte(c)
+	default:
+		sb.WriteByte(c)
+	}
+	return 2
+}
+
+// stringContinuation reports how many bytes follow a closing quote up to and
+// including the quote that continues the same literal: PostgreSQL joins string
+// pieces separated by whitespace with at least one newline, and the pieces
+// after the first keep its escape rules. It returns 0 when the literal ends.
+func stringContinuation(s string) (skip, lines int) {
+	newline := false
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == '\n' || c == '\r':
+			newline = true
+			if c == '\n' {
+				lines++
+			}
+			i++
+		case c == ' ' || c == '\t' || c == '\f' || c == '\v':
+			i++
+		case c == '-' && i+1 < len(s) && s[i+1] == '-':
+			for i < len(s) && s[i] != '\n' && s[i] != '\r' {
+				i++
+			}
+		case c == '\'' && newline:
+			return i + 1, lines
+		default:
+			return 0, 0
+		}
+	}
+	return 0, 0
 }
 
 func matchDollarTag(s string) (tag string, length int, ok bool) {
@@ -388,13 +490,25 @@ func ParsePGDuration(raw string) (time.Duration, bool) {
 		return 0, true
 	}
 
-	// Split leading numeric part from optional unit suffix.
+	// Split the leading number from the optional unit suffix.
 	idx := 0
-	for idx < len(s) && (unicode.IsDigit(rune(s[idx])) || s[idx] == '.') {
+	for idx < len(s) && (isASCIIDigit(s[idx]) || s[idx] == '.') {
 		idx++
 	}
 	if idx == 0 {
 		return 0, false
+	}
+	if idx < len(s) && (s[idx] == 'e' || s[idx] == 'E') {
+		j := idx + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		if j < len(s) && isASCIIDigit(s[j]) {
+			for j < len(s) && isASCIIDigit(s[j]) {
+				j++
+			}
+			idx = j
+		}
 	}
 	numStr := s[:idx]
 	unit := strings.ToLower(strings.TrimSpace(s[idx:]))
@@ -423,5 +537,11 @@ func ParsePGDuration(raw string) (time.Duration, bool) {
 		return 0, false
 	}
 
-	return time.Duration(val * float64(mult)), true
+	// PostgreSQL keeps these settings as whole milliseconds in 32 bits, so
+	// '100us' is 0, which means no timeout at all.
+	ms := math.RoundToEven(val * float64(mult) / float64(time.Millisecond))
+	if ms > math.MaxInt32 {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
 }

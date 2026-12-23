@@ -34,6 +34,17 @@ type pendingQuery struct {
 	// lookup, when set, marks Pyx's own catalog query, whose answer the
 	// backend pump consumes instead of relaying.
 	lookup *catalogLookup
+	// inCopy is set while the server reads COPY data for an extended-protocol
+	// COPY in this batch and the client has not ended it: it ignores Sync then.
+	inCopy bool
+	// copyEnded is set once the client sent CopyDone or CopyFail for it.
+	copyEnded bool
+}
+
+// ignoresSync reports whether the server, having answered q with
+// CopyInResponse, swallowed the Sync that ended q.
+func (q *pendingQuery) ignoresSync() bool {
+	return q.lookup == nil && !q.copyEnded && len(q.segs) > 0 && !q.segs[len(q.segs)-1].simple
 }
 
 type portalInfo struct {
@@ -126,7 +137,7 @@ func (cs *connSession) answerIfIdle(client net.Conn, pkts ...*protocol.Packet) (
 	cs.clientWriteMu.Lock()
 	defer cs.clientWriteMu.Unlock()
 	cs.stateMu.Lock()
-	idle := len(cs.pending) == 0 && !cs.extendedForwarded
+	idle := len(cs.pending) == 0 && !cs.extendedForwarded && len(cs.open.segs) == 0
 	cs.stateMu.Unlock()
 	if !idle {
 		return false, nil
@@ -168,6 +179,7 @@ func (cs *connSession) forwardExecute(sql string) {
 	cs.stateMu.Lock()
 	defer cs.stateMu.Unlock()
 	cs.open.segs = append(cs.open.segs, segment{sql: sql})
+	cs.open.copyEnded = false
 	cs.sqlSession.ApplyPipelineStatement(sql)
 	cs.stateGen++
 }
@@ -181,12 +193,59 @@ func (cs *connSession) forwardSync(deferred *gatekeeper.Hazard) {
 	cs.queueLocked(deferred)
 }
 
+// noteCopyIn handles CopyInResponse. libpq sends Sync right behind an
+// extended-protocol COPY, and PostgreSQL ignores a Sync that arrives while it
+// reads COPY data, so that Sync gets no ReadyForQuery: its batch goes on until
+// the Sync after CopyDone.
+func (cs *connSession) noteCopyIn() {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	for len(cs.pending) > 0 {
+		q := cs.pending[0]
+		if !q.ignoresSync() {
+			return
+		}
+		cs.pending[0] = nil
+		cs.pending = cs.pending[1:]
+		next := cs.open
+		if len(cs.pending) > 0 {
+			next = cs.pending[0]
+		}
+		next.segs = append(q.segs, next.segs...)
+		next.done += q.done
+		if next.deferredErr == nil {
+			next.deferredErr = q.deferredErr
+		}
+	}
+	cs.open.inCopy = !cs.open.copyEnded
+}
+
+// noteCopyEnd handles the client's CopyDone or CopyFail.
+func (cs *connSession) noteCopyEnd() {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	if len(cs.open.segs) > 0 {
+		cs.open.copyEnded = true
+		cs.open.inCopy = false
+	}
+}
+
+// syncSwallowed reports whether the server will ignore a Sync sent now.
+func (cs *connSession) syncSwallowed() bool {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	return cs.open.inCopy
+}
+
 // noteResponse counts a backend message that completes or fails a statement.
 func (cs *connSession) noteResponse(pktType byte) {
 	if !cs.authenticated.Load() {
 		return
 	}
 	switch pktType {
+	case backendCopyInResponse:
+		cs.noteCopyIn()
+		return
 	case protocol.BackendCommandComplete, protocol.BackendEmptyQueryResponse, protocol.BackendPortalSuspended, protocol.BackendErrorResponse:
 	default:
 		return
@@ -199,6 +258,7 @@ func (cs *connSession) noteResponse(pktType byte) {
 	if !q.failed {
 		if pktType == protocol.BackendErrorResponse {
 			q.failed = true
+			q.inCopy = false
 			q.failAt = q.done
 		} else {
 			q.done++

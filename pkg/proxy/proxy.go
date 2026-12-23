@@ -10,7 +10,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/omakasekim/Pyx/pkg/gatekeeper"
@@ -29,7 +31,13 @@ type Config struct {
 	// Zero means DefaultMaxBackendMessage. Large messages are streamed, not
 	// buffered, so the cap bounds wire framing, not memory.
 	MaxBackendMessage int
+	// LoginTimeout bounds the time from accepting a connection to the
+	// backend's AuthenticationOk. Zero means DefaultLoginTimeout.
+	LoginTimeout time.Duration
 }
+
+// DefaultLoginTimeout is PostgreSQL's default authentication_timeout.
+const DefaultLoginTimeout = 60 * time.Second
 
 // DefaultMaxBackendMessage is 1 GiB, PostgreSQL's own limit on one value.
 const DefaultMaxBackendMessage = 1 << 30
@@ -77,7 +85,9 @@ func NewServer(cfg Config) *Server {
 
 // GetMetrics returns a thread-safe snapshot of proxy telemetry and latency statistics.
 func (s *Server) GetMetrics() Metrics {
-	return s.collector.Snapshot()
+	m := s.collector.Snapshot()
+	m.AuditWriteErrors = s.audit.writeErrors()
+	return m
 }
 
 // Ready returns a channel that is closed once the TCP listener (and optional metrics server) is bound.
@@ -157,6 +167,12 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}()
 
+	return s.acceptLoop(ctx, l)
+}
+
+func (s *Server) acceptLoop(ctx context.Context, l net.Listener) error {
+	const maxDelay = time.Second
+	var delay time.Duration
 	for {
 		clientConn, err := l.Accept()
 		if err != nil {
@@ -168,10 +184,25 @@ func (s *Server) Start(ctx context.Context) error {
 				s.connWG.Wait()
 				return nil
 			default:
+			}
+			if !temporaryAcceptError(err) {
+				// Without a listener the server is over; do not wait for
+				// clients to leave on their own.
+				_ = s.Close()
 				s.connWG.Wait()
 				return err
 			}
+			// Out of file descriptors, or a client that left early: the
+			// listener is still good, so try again shortly.
+			delay = min(max(2*delay, 5*time.Millisecond), maxDelay)
+			log.Printf("[pyx] accept error, retrying in %v: %v", delay, err)
+			select {
+			case <-time.After(delay):
+			case <-s.shutdownCh:
+			}
+			continue
 		}
+		delay = 0
 
 		s.collector.totalConnections.Add(1)
 		s.collector.activeConnections.Add(1)
@@ -181,9 +212,31 @@ func (s *Server) Start(ctx context.Context) error {
 		go func(c net.Conn) {
 			defer s.connWG.Done()
 			defer s.collector.activeConnections.Add(-1)
-			s.handleConnection(c)
+			if err := contain(func() error { s.handleConnection(c); return nil }); err != nil {
+				log.Printf("[pyx] connection from %s closed: %v", c.RemoteAddr(), err)
+			}
 		}(clientConn)
 	}
+}
+
+func temporaryAcceptError(err error) bool {
+	for _, e := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED, syscall.ECONNRESET, syscall.EINTR} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// contain turns a panic in f into an error, so a bug met on one connection
+// closes that connection and not the proxy.
+func contain(f func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("internal error: %v\n%s", r, debug.Stack())
+		}
+	}()
+	return f()
 }
 
 func (s *Server) buildMetricsHTTPServer() *http.Server {
@@ -223,6 +276,10 @@ func (s *Server) buildMetricsHTTPServer() *http.Server {
 	return &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 	}
 }
 
@@ -280,6 +337,22 @@ func (s *Server) handleConnection(client net.Conn) {
 		s.trackConn(client, false)
 	}()
 
+	loginTimeout := s.cfg.LoginTimeout
+	if loginTimeout <= 0 {
+		loginTimeout = DefaultLoginTimeout
+	}
+	// Lifted by the backend pump at AuthenticationOk.
+	_ = client.SetDeadline(time.Now().Add(loginTimeout))
+
+	// The backend is dialled only for a valid startup packet, so clients that
+	// say nothing cannot use up PostgreSQL's connection slots.
+	sess := newConnSession(client.RemoteAddr().String())
+	clientReader := bufio.NewReaderSize(client, 16*1024)
+	startupPkt, isCancel, err := s.readStartup(clientReader, client, sess)
+	if err != nil {
+		return
+	}
+
 	backend, err := net.DialTimeout("tcp", s.cfg.TargetAddr, 5*time.Second)
 	if err != nil {
 		if s.cfg.Verbose {
@@ -293,17 +366,19 @@ func (s *Server) handleConnection(client net.Conn) {
 	s.trackConn(backend, true)
 	defer s.trackConn(backend, false)
 
-	sess := newConnSession(client.RemoteAddr().String())
-	clientReader := bufio.NewReaderSize(client, 16*1024)
-	backendReader := bufio.NewReaderSize(backend, 16*1024)
-
-	// Step 1: Handle initial connection / SSL / GSSENC / CancelRequest negotiation
-	isCancel, err := s.handleHandshake(clientReader, client, backend, sess)
-	if err != nil || isCancel {
+	if _, err := startupPkt.WriteTo(backend); err != nil {
 		return
 	}
+	if isCancel {
+		// PostgreSQL closes the connection once the cancel signal is sent, and
+		// clients wait for that before they reuse the cancelled session.
+		_ = backend.SetReadDeadline(time.Now().Add(10 * time.Second))
+		_, _ = io.Copy(io.Discard, io.LimitReader(backend, 1024))
+		return
+	}
+	backendReader := bufio.NewReaderSize(backend, 16*1024)
 
-	// Step 2: Bidirectional framed pumping with serialized client writes
+	// Bidirectional framed pumping with serialized client writes.
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -311,12 +386,12 @@ func (s *Server) handleConnection(client net.Conn) {
 	go func() {
 		defer wg.Done()
 		defer close(sess.backendGone)
-		errCh <- s.pumpBackendToClient(backendReader, client, sess)
+		errCh <- s.runPump(sess, func() error { return s.pumpBackendToClient(backendReader, client, sess) })
 	}()
 
 	go func() {
 		defer wg.Done()
-		errCh <- s.pumpClientToBackend(clientReader, client, backend, sess)
+		errCh <- s.runPump(sess, func() error { return s.pumpClientToBackend(clientReader, client, backend, sess) })
 	}()
 
 	<-errCh
@@ -325,24 +400,38 @@ func (s *Server) handleConnection(client net.Conn) {
 	wg.Wait()
 }
 
-func (s *Server) handleHandshake(clientReader io.Reader, client, backend net.Conn, sess *connSession) (isCancel bool, err error) {
+func (s *Server) runPump(sess *connSession, pump func() error) error {
+	panicked := true
+	err := contain(func() error {
+		err := pump()
+		panicked = false
+		return err
+	})
+	if panicked {
+		log.Printf("[pyx] connection from %s closed: %v", sess.clientAddr, err)
+	}
+	return err
+}
+
+// readStartup answers encryption requests and returns the packet to forward:
+// a CancelRequest or a validated StartupMessage.
+func (s *Server) readStartup(clientReader io.Reader, client net.Conn, sess *connSession) (pkt *protocol.Packet, isCancel bool, err error) {
 	for attempt := 0; attempt < 4; attempt++ {
 		startupPkt, err := protocol.ReadStartupPacket(clientReader)
 		if err != nil {
-			return false, err
+			return nil, false, err
 		}
 
 		if code, ok := protocol.StartupCode(startupPkt); ok {
 			switch code {
 			case protocol.SSLRequestCode, protocol.GSSENCRequestCode:
 				if _, err := client.Write([]byte{'N'}); err != nil {
-					return false, err
+					return nil, false, err
 				}
 				continue
 
 			case protocol.CancelRequestCode:
-				_, err := startupPkt.WriteTo(backend)
-				return true, err
+				return startupPkt, true, nil
 			}
 		}
 
@@ -355,16 +444,16 @@ func (s *Server) handleHandshake(clientReader io.Reader, client, backend net.Con
 				strictErr.Error(),
 			)
 			_ = sess.writeClientPackets(client, errPkt)
-			return false, strictErr
+			return nil, false, strictErr
 		}
 		sess.user = params["user"]
 		sess.database = params["database"]
 		sess.appName = params["application_name"]
-
-		_, err = startupPkt.WriteTo(backend)
-		return false, err
+		sess.confirmed.ApplyStartupOptions(params)
+		sess.sqlSession.ApplyStartupOptions(params)
+		return startupPkt, false, nil
 	}
-	return false, errors.New("too many startup negotiation requests")
+	return nil, false, errors.New("too many startup negotiation requests")
 }
 
 // streamToClient relays a message body straight from the backend under the
@@ -424,6 +513,7 @@ func (s *Server) pumpBackendToClient(backendReader io.Reader, client net.Conn, s
 		if pkt.Type == protocol.BackendAuthentication {
 			if code, ok := protocol.ExtractAuthCode(pkt); ok && code == protocol.AuthOk {
 				sess.authenticated.Store(true)
+				_ = client.SetDeadline(time.Time{})
 			}
 		}
 
@@ -472,6 +562,12 @@ const MaxClientCopyData = 1 << 30
 
 // msgFunctionCall is the legacy fast-path FunctionCall message.
 const msgFunctionCall = 'F'
+
+const (
+	msgCopyDone           = 'c'
+	msgCopyFail           = 'f'
+	backendCopyInResponse = 'G'
+)
 
 // refuse answers a refused simple query. When earlier work is still waiting
 // for the backend, the refusal is queued behind it by forwarding a Sync, which
@@ -759,6 +855,13 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			}
 
 		case protocol.MsgSync:
+			if sess.syncSwallowed() {
+				// The server is reading COPY data and ignores this Sync.
+				if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
+					return writeErr
+				}
+				continue
+			}
 			skipped := sess.skipUntilSync
 			direct := sess.answeredDirect
 			deferred := sess.deferredErr
@@ -791,6 +894,9 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			}
 
 		default:
+			if pkt.Type == msgCopyDone || pkt.Type == msgCopyFail {
+				sess.noteCopyEnd()
+			}
 			if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
 				return writeErr
 			}

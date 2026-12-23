@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- `REINDEX (` crashed the whole proxy (index out of range), so any logged-in client could disconnect everyone. Fixed, and a panic on one connection now closes only that connection.
+- Statements that ran on the server without Pyx seeing them: anything after a carriage return that ends a `--` comment, and after an `E'...'` string continued on the next line.
+- `lock_timeout` changes Pyx missed, after which locking DDL passed: `DISCARD ALL`, `RESET "lock_timeout"`, values under 0.5 ms (PostgreSQL rounds them to 0), escapes such as `E'\x30'`, a quoted `"set_config"`, casts, a second `set_config` in one statement, and `set_config` in a CTE. A value Pyx cannot read, a parameter included, now counts as no timeout.
+- A client that connected and sent nothing held a PostgreSQL connection for as long as it liked. Pyx now connects to the backend only after a valid startup packet and closes logins that take over 60 seconds (`Config.LoginTimeout`).
+
+### Fixed
+- After a `COPY ... FROM STDIN` over the extended protocol (as libpq's `PQexecParams` sends it), Pyx waited for a `ReadyForQuery` the server never sends. From then on each refusal arrived one message late, so a refused `DROP TABLE` looked like an empty success.
+- One `EMFILE` on accept stopped the proxy, and it then hung until every client had left. It now retries.
+- `TRUNCATE scratch *, users` passed when only `scratch` was allowlisted.
+- Deeply nested parentheses in a `WHERE` took quadratic time.
+- Lost audit records were silent. They are now logged and counted as `audit_write_errors` in `/metrics`, and the next record starts on its own line. Long SQL is no longer cut inside a character.
+- `--report-json` could leave a half-written file; it is now replaced atomically.
+- A refusal of a WARNING hazard was sent as an `ErrorResponse` with severity `WARNING`, which the protocol does not allow. Refusals are always `ERROR`.
+- Pyx closed a forwarded `CancelRequest` before the server had acted on it.
+
+### Added
+- PL/pgSQL `DO` blocks are inspected statement by statement, `EXECUTE '...'` included.
+- `TABLE_REWRITE_DDL` covers `ADD COLUMN` with a serial type, an identity or a stored generated column, and the `uuidv4()`/`uuidv7()` defaults of PostgreSQL 18.
+- A `lock_timeout` from the startup packet (parameter or `options`) counts as configured.
+
+### Changed
+- Unknown keys and rule names in a policy file are errors instead of being ignored.
+- README: removed the unmeasured latency claim and the list of untested drivers; added what Pyx cannot see.
+
 ## [0.7.0] - 2026-12-22
 
 ### Security

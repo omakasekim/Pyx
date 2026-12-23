@@ -14,6 +14,11 @@ type SessionState struct {
 	HasLocalLockTimeout   bool
 	LocalLockTimeout      time.Duration
 
+	// HasDefaultLockTimeout and DefaultLockTimeout hold a lock_timeout given in
+	// the startup packet: what RESET, SET ... TO DEFAULT and DISCARD ALL return to.
+	HasDefaultLockTimeout bool
+	DefaultLockTimeout    time.Duration
+
 	// TxFailed marks a transaction block PostgreSQL has aborted (ReadyForQuery 'E').
 	// COMMIT of such a block rolls it back.
 	TxFailed bool
@@ -141,6 +146,9 @@ func (s *SessionState) EffectiveLockTimeout() (d time.Duration, configured bool)
 	if s.HasSessionLockTimeout {
 		return s.SessionLockTimeout, true
 	}
+	if s.HasDefaultLockTimeout {
+		return s.DefaultLockTimeout, true
+	}
 	return 0, false
 }
 
@@ -249,7 +257,8 @@ func (s *SessionState) Equal(o *SessionState) bool {
 	if s == nil || o == nil {
 		return s == o
 	}
-	if s.InTransaction != o.InTransaction || s.TxFailed != o.TxFailed ||
+	if s.HasDefaultLockTimeout != o.HasDefaultLockTimeout || s.DefaultLockTimeout != o.DefaultLockTimeout ||
+		s.InTransaction != o.InTransaction || s.TxFailed != o.TxFailed ||
 		s.captureLockTimeout() != o.captureLockTimeout() ||
 		s.implicit != o.implicit || s.implicitStart != o.implicitStart ||
 		(s.txStart == nil) != (o.txStart == nil) || len(s.savepoints) != len(o.savepoints) {
@@ -346,14 +355,15 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 		return
 
 	case "RESET":
-		if len(tokens) >= 2 && tokens[1].Kind == TokWord {
-			target := tokens[1].Upper
-			if target == "LOCK_TIMEOUT" || target == "ALL" {
-				s.HasLocalLockTimeout = false
-				s.LocalLockTimeout = 0
-				s.HasSessionLockTimeout = false
-				s.SessionLockTimeout = 0
-			}
+		if len(tokens) >= 2 && (isName(tokens[1], "lock_timeout") || isWord(tokens[1], "ALL")) {
+			s.restoreLockTimeout(lockTimeoutState{})
+		}
+		return
+
+	case "DISCARD":
+		// Connection pools send DISCARD ALL, which includes RESET ALL.
+		if len(tokens) >= 2 && isWord(tokens[1], "ALL") {
+			s.restoreLockTimeout(lockTimeoutState{})
 		}
 		return
 
@@ -361,8 +371,14 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 		s.applySetLockTimeout(tokens)
 		return
 
-	case "SELECT":
+	case "SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "MERGE":
 		s.applySetConfig(tokens)
+		return
+
+	case "DO":
+		for _, st := range doStatements(tokens, 0) {
+			s.applyDoStatement(st.Tokens)
+		}
 		return
 	}
 }
@@ -408,8 +424,7 @@ func (s *SessionState) applySetLockTimeout(tokens []Token) {
 	if i >= len(tokens) {
 		return
 	}
-	param := tokens[i]
-	if (param.Kind != TokWord && param.Kind != TokIdent) || !strings.EqualFold(param.Raw, "lock_timeout") {
+	if !isName(tokens[i], "lock_timeout") {
 		return
 	}
 	i++
@@ -429,63 +444,137 @@ func (s *SessionState) applySetLockTimeout(tokens []Token) {
 	var dur time.Duration
 	var ok bool
 	if valTok.Kind == TokWord && valTok.Upper == "DEFAULT" {
-		dur, ok = 0, true
+		dur, ok = s.DefaultLockTimeout, true
 	} else if valTok.Kind == TokString || valTok.Kind == TokNumber {
 		dur, ok = ParsePGDuration(valTok.Raw)
 	}
 	if !ok {
-		return
+		// A value Pyx cannot read might be anything: assume no timeout. If the
+		// server rejects it, the error undoes this.
+		dur = 0
 	}
+	s.setLockTimeout(dur, isLocal)
+}
 
+func (s *SessionState) setLockTimeout(dur time.Duration, isLocal bool) {
 	if isLocal {
 		s.HasLocalLockTimeout = true
 		s.LocalLockTimeout = dur
-	} else {
-		s.HasSessionLockTimeout = true
-		s.SessionLockTimeout = dur
-		// SET SESSION overrides any active local override in the current statement stream.
-		s.HasLocalLockTimeout = false
-		s.LocalLockTimeout = 0
+		return
+	}
+	s.HasSessionLockTimeout = true
+	s.SessionLockTimeout = dur
+	// SET SESSION overrides any active local override in the current statement stream.
+	s.HasLocalLockTimeout = false
+	s.LocalLockTimeout = 0
+}
+
+// isName reports whether t names the parameter or function lower, quoted or not.
+func isName(t Token, lower string) bool {
+	return (t.Kind == TokWord || t.Kind == TokIdent) && strings.EqualFold(t.Raw, lower)
+}
+
+// applySetConfig follows every set_config('lock_timeout', value, is_local) call
+// in a statement. A value that is not a literal (a parameter or an expression)
+// is unknown to Pyx, which then assumes no timeout.
+func (s *SessionState) applySetConfig(tokens []Token) {
+	for i := 1; i+1 < len(tokens); i++ {
+		if !isName(tokens[i], "set_config") || tokens[i+1].Kind != TokLParen {
+			continue
+		}
+		end := skipBalancedParens(tokens, i+1)
+		if end-1 < i+2 {
+			continue
+		}
+		args := splitTopLevelComma(tokens[i+2 : end-1])
+		if len(args) != 3 || args[0][0].Kind != TokString || !strings.EqualFold(args[0][0].Raw, "lock_timeout") {
+			continue
+		}
+		dur, ok := time.Duration(0), false
+		if v := args[1]; isLiteral(v) {
+			dur, ok = ParsePGDuration(v[0].Raw)
+		}
+		if !ok {
+			dur = 0
+		}
+		isLocal := false
+		if v := args[2]; isLiteral(v) || len(v) == 1 && v[0].Kind == TokWord {
+			switch strings.ToLower(v[0].Raw) {
+			case "true", "t", "1", "on", "yes", "y":
+				isLocal = true
+			}
+		} else {
+			// Unknown scope: take the shorter one for a timeout, the longer one for none.
+			isLocal = dur > 0
+		}
+		s.setLockTimeout(dur, isLocal)
 	}
 }
 
-func (s *SessionState) applySetConfig(tokens []Token) {
-	// Look for SELECT [pg_catalog.]set_config('lock_timeout', '<val>', <is_local>)
-	for i := 1; i+6 < len(tokens); i++ {
-		if tokens[i].Kind == TokWord && tokens[i].Upper == "SET_CONFIG" && tokens[i+1].Kind == TokLParen {
-			arg1 := tokens[i+2]
-			if arg1.Kind != TokString || !strings.EqualFold(arg1.Raw, "lock_timeout") {
-				continue
-			}
-			if tokens[i+3].Kind != TokComma {
-				continue
-			}
-			arg2 := tokens[i+4]
-			if arg2.Kind != TokString && arg2.Kind != TokNumber {
-				continue
-			}
-			dur, ok := ParsePGDuration(arg2.Raw)
-			if !ok {
-				continue
-			}
-			isLocal := false
-			if i+6 < len(tokens) && tokens[i+5].Kind == TokComma {
-				arg3 := tokens[i+6]
-				v := strings.ToLower(arg3.Raw)
-				if v == "true" || v == "t" || v == "1" || v == "on" {
-					isLocal = true
-				}
-			}
-			if isLocal {
-				s.HasLocalLockTimeout = true
-				s.LocalLockTimeout = dur
-			} else {
-				s.HasSessionLockTimeout = true
-				s.SessionLockTimeout = dur
-				s.HasLocalLockTimeout = false
-				s.LocalLockTimeout = 0
-			}
+// isLiteral reports whether v is one string or number, with an optional cast.
+func isLiteral(v []Token) bool {
+	if len(v) == 0 || (v[0].Kind != TokString && v[0].Kind != TokNumber) {
+		return false
+	}
+	return len(v) == 1 || (v[1].Kind == TokOp && v[1].Raw == "::")
+}
+
+// ApplyStartupOptions takes a lock_timeout given at connection time, either as
+// a startup parameter or in options ("-c lock_timeout=2s"). As in PostgreSQL,
+// the parameter wins over options.
+func (s *SessionState) ApplyStartupOptions(params map[string]string) {
+	set := func(name, value string) {
+		if !strings.EqualFold(strings.ReplaceAll(name, "-", "_"), "lock_timeout") {
 			return
 		}
+		// The server refuses the login if the value is invalid.
+		s.DefaultLockTimeout, s.HasDefaultLockTimeout = ParsePGDuration(value)
 	}
+	args := splitOptions(params["options"])
+	for i := 0; i < len(args); i++ {
+		opt := ""
+		switch {
+		case args[i] == "-c" && i+1 < len(args):
+			i++
+			opt = args[i]
+		case strings.HasPrefix(args[i], "--"):
+			opt = args[i][2:]
+		case strings.HasPrefix(args[i], "-c"):
+			opt = args[i][2:]
+		}
+		if name, value, ok := strings.Cut(opt, "="); ok {
+			set(name, value)
+		}
+	}
+	for name, value := range params {
+		set(name, value)
+	}
+}
+
+// splitOptions splits on unescaped whitespace; a backslash keeps the next byte.
+func splitOptions(s string) []string {
+	var out []string
+	var sb strings.Builder
+	in := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == ' ' || (c >= '\t' && c <= '\r'):
+			if in {
+				out = append(out, sb.String())
+				sb.Reset()
+				in = false
+			}
+			continue
+		case c == '\\' && i+1 < len(s):
+			i++
+			c = s[i]
+		}
+		in = true
+		sb.WriteByte(c)
+	}
+	if in {
+		out = append(out, sb.String())
+	}
+	return out
 }

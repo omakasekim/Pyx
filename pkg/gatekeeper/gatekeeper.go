@@ -1,8 +1,11 @@
 package gatekeeper
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strconv"
@@ -80,17 +83,11 @@ type Hazard struct {
 	Line           int        `json:"line,omitempty"`
 }
 
-// WireSeverity maps internal hazard severity to a PostgreSQL wire-safe ErrorResponse
-// severity level so non-fatal policy rejections never cause clients to drop connections.
+// WireSeverity is the severity of the ErrorResponse that refuses a statement.
+// The protocol allows only ERROR, FATAL and PANIC there; FATAL and PANIC would
+// make clients drop the connection.
 func (h Hazard) WireSeverity() string {
-	switch h.Severity {
-	case SeverityNotice:
-		return "NOTICE"
-	case SeverityWarning:
-		return "WARNING"
-	default:
-		return "ERROR"
-	}
+	return "ERROR"
 }
 
 // Policy defines configurable SQL enforcement behavior for Gatekeeper.
@@ -130,8 +127,14 @@ func LoadPolicyFile(path string) (Policy, error) {
 		return Policy{}, fmt.Errorf("read policy file: %w", err)
 	}
 	p := DefaultPolicy(true)
-	if err := json.Unmarshal(data, &p); err != nil {
+	// A misspelled key must not silently leave a rule at its default.
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
 		return Policy{}, fmt.Errorf("parse policy JSON: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return Policy{}, errors.New("parse policy JSON: unexpected data after the policy object")
 	}
 	if err := p.Validate(); err != nil {
 		return Policy{}, err
@@ -153,6 +156,15 @@ func (p Policy) Validate() error {
 		case "", CopyDeny, CopyWarn, CopyAllow:
 		default:
 			return fmt.Errorf("invalid %s %q: must be \"deny\", \"warn\" or \"allow\"", name, a)
+		}
+	}
+	for _, r := range p.DisabledRules {
+		switch r {
+		case HazardTableLockDDL, HazardNonConcurrentIndex, HazardUnqualifiedMutation, HazardVacuumFull,
+			HazardNonConcurrentDrop, HazardTableRewriteDDL, HazardDropDatabaseOrSchema, HazardLockTimeoutDisabled,
+			HazardLockTimeoutExceeded, HazardCopyProgram, HazardCopyServerFile:
+		default:
+			return fmt.Errorf("unknown rule %q in disabled_rules", r)
 		}
 	}
 	for _, fn := range p.AllowFunctionCalls {
@@ -392,14 +404,25 @@ func (g *Gatekeeper) inspectStatement(stmt Statement, session *SessionState) []H
 
 	var hazards []Hazard
 
+	if isWord(tokens[0], "DO") {
+		return g.inspectDo(stmt, session)
+	}
+
 	// Apply state transitions first (BEGIN, COMMIT, ROLLBACK, SET lock_timeout, RESET, set_config).
-	prevTimeout, prevConfigured := session.EffectiveLockTimeout()
+	before := *session
 	session.ApplyTokens(tokens)
-	curTimeout, curConfigured := session.EffectiveLockTimeout()
-	// Check if a SET lock_timeout explicitly exceeded Policy.MaxLockTimeout.
+	g.checkTimeoutChange(&before, session, stmt, &hazards)
+	g.inspectExecuted(tokens, stmt, session, &hazards)
+	return hazards
+}
+
+// checkTimeoutChange reports a statement that raised lock_timeout over the policy maximum.
+func (g *Gatekeeper) checkTimeoutChange(before, after *SessionState, stmt Statement, out *[]Hazard) {
+	prevTimeout, prevConfigured := before.EffectiveLockTimeout()
+	curTimeout, curConfigured := after.EffectiveLockTimeout()
 	if g.maxLockTimeout > 0 && curConfigured && curTimeout > g.maxLockTimeout &&
 		(!prevConfigured || curTimeout != prevTimeout) {
-		g.addHazard(&hazards, Hazard{
+		g.addHazard(out, Hazard{
 			Type:        HazardLockTimeoutExceeded,
 			Severity:    SeverityHigh,
 			SQLState:    "55P03",
@@ -408,54 +431,56 @@ func (g *Gatekeeper) inspectStatement(stmt Statement, session *SessionState) []H
 			Remediation: fmt.Sprintf("Set lock_timeout <= %s (e.g. SET LOCAL lock_timeout = '%s';).", g.maxLockTimeout, g.maxLockTimeout),
 		}, stmt)
 	}
+}
 
+// inspectExecuted applies every statement rule to tokens.
+func (g *Gatekeeper) inspectExecuted(tokens []Token, stmt Statement, session *SessionState, hazards *[]Hazard) {
 	// Unwrap EXPLAIN ANALYZE and PREPARE ... AS, whose wrapped statement is executed
 	// (immediately or by a later EXECUTE) and must be inspected like a bare statement.
 	mainTokens, executes := unwrapExecutedStatement(tokens)
 	if !executes || len(mainTokens) == 0 {
-		return hazards
+		return
 	}
 
 	// Unwrap leading WITH [RECURSIVE] CTEs while also inspecting writable CTE bodies.
 	if mainTokens[0].Kind == TokWord && mainTokens[0].Upper == "WITH" {
 		rest, cteBodies := splitLeadingCTEs(mainTokens)
 		for _, body := range cteBodies {
-			g.inspectCTEBody(body, stmt, &hazards, 0)
+			g.inspectCTEBody(body, stmt, hazards, 0)
 		}
 		if len(rest) == 0 {
-			return hazards
+			return
 		}
 		mainTokens = rest
 	}
 
 	if mainTokens[0].Kind != TokWord {
-		return hazards
+		return
 	}
 
 	switch mainTokens[0].Upper {
 	case "ALTER":
-		g.inspectAlter(mainTokens, stmt, session, &hazards)
+		g.inspectAlter(mainTokens, stmt, session, hazards)
 	case "DROP":
-		g.inspectDrop(mainTokens, stmt, session, &hazards)
+		g.inspectDrop(mainTokens, stmt, session, hazards)
 	case "TRUNCATE":
-		g.inspectTruncate(mainTokens, stmt, session, &hazards)
+		g.inspectTruncate(mainTokens, stmt, session, hazards)
 	case "LOCK":
-		g.inspectLockTable(mainTokens, stmt, session, &hazards)
+		g.inspectLockTable(mainTokens, stmt, session, hazards)
 	case "CLUSTER":
-		g.inspectCluster(mainTokens, stmt, session, &hazards)
+		g.inspectCluster(mainTokens, stmt, session, hazards)
 	case "REINDEX":
-		g.inspectReindex(mainTokens, stmt, session, &hazards)
+		g.inspectReindex(mainTokens, stmt, session, hazards)
 	case "CREATE":
-		g.inspectCreate(mainTokens, stmt, &hazards)
+		g.inspectCreate(mainTokens, stmt, hazards)
 	case "VACUUM":
-		g.inspectVacuum(mainTokens, stmt, &hazards)
+		g.inspectVacuum(mainTokens, stmt, hazards)
 	case "UPDATE", "DELETE", "MERGE":
-		g.inspectMutation(mainTokens, stmt, &hazards)
+		g.inspectMutation(mainTokens, stmt, hazards)
 	case "COPY":
-		g.inspectCopy(mainTokens, stmt, &hazards)
+		g.inspectCopy(mainTokens, stmt, hazards)
 	}
 
-	return hazards
 }
 
 // unwrapExecutedStatement strips EXPLAIN and PREPARE prefixes and returns the statement
@@ -575,6 +600,8 @@ var volatileFunctions = map[string]struct{}{
 	"UUID_GENERATE_V1":   {},
 	"UUID_GENERATE_V1MC": {},
 	"UUID_GENERATE_V4":   {},
+	"UUIDV4":             {},
+	"UUIDV7":             {},
 	"NEXTVAL":            {},
 	"TXID_CURRENT":       {},
 	"PG_CURRENT_XACT_ID": {},
@@ -627,6 +654,19 @@ func (g *Gatekeeper) inspectAlterTableRewrites(actions []Token, table string, st
 				isWord(sub[j], "UNIQUE") || isWord(sub[j], "FOREIGN") || isWord(sub[j], "CHECK") || isWord(sub[j], "EXCLUDE")) {
 				continue
 			}
+			if kind := rewritingColumn(sub[j:]); kind != "" {
+				g.addHazard(out, Hazard{
+					Type:        HazardTableRewriteDDL,
+					Severity:    SeverityHigh,
+					SQLState:    "55P03",
+					Message:     fmt.Sprintf("Pyx Gatekeeper: Full table rewrite DDL (ADD COLUMN %s) detected", kind),
+					Detail:      fmt.Sprintf("ADD COLUMN with %s computes a value for every existing row, so PostgreSQL rewrites the table under an ACCESS EXCLUSIVE lock.", kind),
+					Remediation: "Add a plain nullable column, backfill existing rows in batches, then attach the sequence or default.",
+					Table:       table,
+				}, stmt)
+				emitted = true
+				continue
+			}
 			// Scan for DEFAULT clause at parenDepth 0, then check expression for volatile function calls.
 			depth := 0
 			for k := j; k < len(sub); k++ {
@@ -656,6 +696,36 @@ func (g *Gatekeeper) inspectAlterTableRewrites(actions []Token, table string, st
 			}
 		}
 	}
+}
+
+// rewritingColumn names the reason an ADD COLUMN definition (after ADD) fills in
+// every existing row: a serial type, an identity or a stored generated column.
+func rewritingColumn(def []Token) string {
+	i := 0
+	if i < len(def) && isWord(def[i], "COLUMN") {
+		i++
+	}
+	if i+2 < len(def) && isWord(def[i], "IF") && isWord(def[i+1], "NOT") && isWord(def[i+2], "EXISTS") {
+		i += 3
+	}
+	if i+1 >= len(def) {
+		return ""
+	}
+	switch def[i+1].Upper {
+	case "SERIAL", "BIGSERIAL", "SMALLSERIAL", "SERIAL2", "SERIAL4", "SERIAL8":
+		return "type " + strings.ToLower(def[i+1].Raw)
+	}
+	gen := findTopLevelWord(def, i+1, "GENERATED")
+	if gen < 0 {
+		return ""
+	}
+	if hasTopLevelWord(def[gen:], "IDENTITY") {
+		return "GENERATED ... AS IDENTITY"
+	}
+	if hasTopLevelWord(def[gen:], "STORED") {
+		return "GENERATED ... STORED"
+	}
+	return ""
 }
 
 func findVolatileCall(tokens []Token) string {
@@ -812,7 +882,7 @@ func (g *Gatekeeper) inspectReindex(tokens []Token, stmt Statement, session *Ses
 	}
 	if len(tokens) >= 2 && tokens[1].Kind == TokLParen {
 		end := skipBalancedParens(tokens, 1)
-		if optionEnabled(tokens[2:end-1], "CONCURRENTLY") {
+		if end > 2 && optionEnabled(tokens[2:end-1], "CONCURRENTLY") {
 			return
 		}
 	}
@@ -1127,28 +1197,34 @@ func parseBoolWord(t Token) (bool, bool) {
 	return false, false
 }
 
+// stripOuterParens removes every pair of parentheses that encloses all of
+// tokens, in one pass, so deep nesting costs linear time.
 func stripOuterParens(tokens []Token) []Token {
-	for len(tokens) >= 2 && tokens[0].Kind == TokLParen && tokens[len(tokens)-1].Kind == TokRParen {
-		// Verify opening paren at 0 matches the very last token
-		depth := 0
-		matchedEnd := false
-		for i, tok := range tokens {
-			if tok.Kind == TokLParen {
-				depth++
-			} else if tok.Kind == TokRParen {
-				depth--
-				if depth == 0 {
-					matchedEnd = (i == len(tokens)-1)
-					break
-				}
-			}
-		}
-		if !matchedEnd {
-			break
-		}
-		tokens = tokens[1 : len(tokens)-1]
+	open := 0
+	for open < len(tokens) && tokens[open].Kind == TokLParen {
+		open++
 	}
-	return tokens
+	closing := 0
+	for closing < len(tokens)-open && tokens[len(tokens)-1-closing].Kind == TokRParen {
+		closing++
+	}
+	// Leading parentheses still open after the middle are the ones that can
+	// match the trailing run; low is the fewest that stay open throughout.
+	depth, low := open, open
+	for _, tok := range tokens[open : len(tokens)-closing] {
+		switch tok.Kind {
+		case TokLParen:
+			depth++
+		case TokRParen:
+			depth--
+			low = min(low, depth)
+		}
+	}
+	// The trailing run first closes depth-low inner ones, then low outer ones.
+	if low <= 0 || closing != depth {
+		return tokens
+	}
+	return tokens[low : len(tokens)-low]
 }
 
 func splitTopLevelKeyword(tokens []Token, kw string) [][]Token {
@@ -1294,6 +1370,9 @@ func parseTableList(tokens []Token, start int, stopWords map[string]bool) []stri
 		}
 		tables = append(tables, tbl)
 		i = next
+		if i < len(tokens) && tokens[i].Kind == TokOp && tokens[i].Raw == "*" {
+			i++ // "name *" includes descendant tables
+		}
 		if i < len(tokens) && tokens[i].Kind == TokComma {
 			i++
 			continue

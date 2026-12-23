@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -165,7 +166,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			}
 			auditFile = f
 			auditWriter = f
-			defer func() { _ = auditFile.Close() }()
+			defer func() {
+				if err := auditFile.Close(); err != nil {
+					log.Printf("[pyx] failed to close audit log: %v", err)
+				}
+			}()
 		}
 	}
 
@@ -192,7 +197,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	go func() {
 		select {
 		case <-sigCh:
-			log.Println("[pyx] shutdown signal received, draining connections...")
+			log.Println("[pyx] shutdown signal received, closing connections...")
 			cancel()
 			_ = srv.Close()
 		case <-ctx.Done():
@@ -226,7 +231,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			log.Printf("[pyx] failed to marshal shutdown JSON report: %v", err)
 			return 1
 		}
-		if err := os.WriteFile(*reportJSONPath, append(data, '\n'), 0o600); err != nil {
+		if err := writeFileAtomic(*reportJSONPath, append(data, '\n')); err != nil {
 			log.Printf("[pyx] failed to write shutdown JSON report to %q: %v", *reportJSONPath, err)
 			return 1
 		}
@@ -234,6 +239,36 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	return 0
+}
+
+// writeFileAtomic replaces path only once the new content is safely on disk, so
+// a crash or a full disk leaves the previous file whole. Devices and pipes are
+// written directly.
+func writeFileAtomic(path string, data []byte) error {
+	if fi, err := os.Stat(path); err == nil && !fi.Mode().IsRegular() {
+		return os.WriteFile(path, data, 0o600)
+	}
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
 // parseSize parses a positive byte count such as "1048576", "64KiB", "256MB"

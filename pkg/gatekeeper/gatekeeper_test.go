@@ -313,7 +313,7 @@ func TestParsePGDuration(t *testing.T) {
 		{"1min", time.Minute, true},
 		{"0", 0, true},
 		{"DEFAULT", 0, true},
-		{"100us", 100 * time.Microsecond, true},
+		{"100us", 0, true},
 		{"invalid", 0, false},
 		{"-5s", 0, false},
 	}

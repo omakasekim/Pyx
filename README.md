@@ -1,6 +1,6 @@
 # Pyx: Deterministic PostgreSQL Wire-Protocol Proxy & Query Gatekeeper
 
-Pyx is an ultra-low-latency, zero-external-dependency TCP proxy implementing the PostgreSQL 3.0 frontend/backend protocol in pure Go. It sits transparently between application services and PostgreSQL instances, intercepting simple and extended query traffic at the wire level and enforcing database locking, migration, table-rewrite, and mutation policies before dangerous statements reach the database engine.
+Pyx is a zero-dependency TCP proxy implementing the PostgreSQL 3.0 frontend/backend protocol in pure Go. It sits transparently between application services and PostgreSQL instances, intercepting simple and extended query traffic at the wire level and enforcing database locking, migration, table-rewrite, and mutation policies before dangerous statements reach the database engine.
 
 ## Architectural Overview
 
@@ -19,7 +19,9 @@ Application / Service
 | 2. SQL-Aware Lexer & Policy Gatekeeper                            |
 |    - Strips comments (--, nested /* */), string & $tag$ literals  |
 |    - Table-locking DDL without bounded lock_timeout               |
-|    - Full table-rewrite DDL (ALTER COLUMN TYPE, volatile DEFAULT) |
+|    - Full table-rewrite DDL (ALTER COLUMN TYPE, volatile DEFAULT, |
+|      serial, identity and stored generated columns)               |
+|    - The same rules inside DO blocks                              |
 |    - Non-concurrent index creation / drops & VACUUM (FULL)        |
 |    - Unqualified & tautological bulk UPDATE / DELETE / MERGE      |
 |    - Destructive DROP DATABASE / DROP SCHEMA CASCADE              |
@@ -43,7 +45,7 @@ Static migration linters in CI only catch committed migration scripts; they cann
 3. Unqualified or tautological bulk mutations triggered by application bugs or prepared statements.
 4. Prepared-statement TOCTOU reuse after a transaction-local `lock_timeout` expires.
 
-By enforcing policy directly inside the network layer, Pyx rejects hazardous operations with native PostgreSQL `ErrorResponse` packets (SQLSTATE `55P03`, `54000`, `42501`) while preserving transaction status (`I`/`T`/`E`) and extended query synchronization across `libpq`, `pgx`, `node-postgres`, `asyncpg`, JDBC, and `psql`.
+By enforcing policy directly inside the network layer, Pyx rejects hazardous operations with native PostgreSQL `ErrorResponse` packets (SQLSTATE `55P03`, `54000`, `42501`) while preserving transaction status (`I`/`T`/`E`) and extended query synchronization so ordinary client libraries keep working. The end-to-end suite runs pgx and psql through Pyx; other drivers use the same protocol but are not tested here.
 
 ## Dual Operational Procedures
 
@@ -65,7 +67,7 @@ Pyx provides two operational modes to fit both CI staging pipelines and high-thr
 | `TABLE_LOCK_DDL` | `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `LOCK TABLE` (without `NOWAIT`), `CLUSTER`, non-concurrent `REINDEX` without active `lock_timeout` | `ERROR` | `55P03` | Prepend `SET LOCAL lock_timeout = '2s';` |
 | `LOCK_TIMEOUT_DISABLED` | Table-locking DDL while `lock_timeout` is explicitly `0` or `DEFAULT` | `ERROR` | `55P03` | Configure a positive bounded `lock_timeout` |
 | `LOCK_TIMEOUT_EXCEEDED` | `lock_timeout` exceeding policy `max_lock_timeout` ceiling | `ERROR` | `55P03` | Lower `lock_timeout` within configured policy limit |
-| `TABLE_REWRITE_DDL` | `ALTER TABLE ... ALTER COLUMN TYPE` or `ADD COLUMN ... DEFAULT <volatile_fn()>` | `ERROR` | `55P03` | Use expand-and-contract or nullable column + batched backfill |
+| `TABLE_REWRITE_DDL` | `ALTER TABLE ... ALTER COLUMN TYPE`, `ADD COLUMN ... DEFAULT <volatile_fn()>`, and `ADD COLUMN` with a serial type, `GENERATED ... AS IDENTITY` or `GENERATED ... STORED` | `ERROR` | `55P03` | Use expand-and-contract or nullable column + batched backfill |
 | `NON_CONCURRENT_INDEX` | `CREATE [UNIQUE] INDEX` without `CONCURRENTLY` | `ERROR` | `54000` | Use `CREATE [UNIQUE] INDEX CONCURRENTLY` |
 | `NON_CONCURRENT_DROP_INDEX` | `DROP INDEX` without `CONCURRENTLY` | `WARNING` | `54000` | Use `DROP INDEX CONCURRENTLY` |
 | `VACUUM_FULL` | `VACUUM FULL` and `VACUUM (FULL ...)` | `ERROR` | `55P03` | Use standard `VACUUM` or `pg_repack` |
@@ -89,6 +91,14 @@ When the server reports an error, Pyx counts the statements it completed first a
 
 A prepared statement is checked at `Parse`, again at `Bind`, and once more at `Execute` if a statement executed since the `Bind` changed the session (for example `SET lock_timeout = 0` run between binding and executing a DDL portal). A refusal for a message queued behind work still running on the server is held back and sent in order, just before the server's `ReadyForQuery` for it.
 
+A `lock_timeout` given at connection time, as a startup parameter (`lock_timeout=2s` in a pgx DSN) or in `options=-c lock_timeout=2s`, counts as configured, and `RESET`, `SET ... TO DEFAULT` and `DISCARD ALL` return to it. Pyx cannot see a default set with `ALTER ROLE`, `ALTER DATABASE` or in `postgresql.conf`, and still asks for a timeout there. PostgreSQL keeps `lock_timeout` in whole milliseconds, so `'100us'` is 0, no timeout, and is treated so. If Pyx cannot read the value (`set_config('lock_timeout', $1, false)`, an expression), it assumes no timeout.
+
+## DO Blocks and Limits
+
+The statements in a `DO` block written in PL/pgSQL are checked one by one with the same rules, as if every branch ran: `DO $$ BEGIN DROP TABLE t; END $$` needs a `lock_timeout` like a bare `DROP TABLE`, and a `SET LOCAL lock_timeout` earlier in the block counts. `EXECUTE` of a string literal is checked too; when the text is built at run time (`||`, `format()`), only the DDL that is visible in the literal is.
+
+Pyx guards against mistakes. It is not a security boundary against someone who writes SQL to get past it: it does not see what functions, procedures, triggers or rules do when they are called, nor SQL text built at run time, and it assumes `standard_conforming_strings = on` (PostgreSQL's default).
+
 ## FunctionCall Allowlist
 
 The legacy `FunctionCall` message (`'F'`) runs a function by OID with no SQL text, so Pyx cannot inspect it: before 0.7.0 a `FunctionCall` to `set_config('lock_timeout', '0', false)` changed the server's `lock_timeout` without Pyx seeing a `SET`. Since 0.7.0 Pyx forwards a `FunctionCall` only when its target is one of the large-object functions libpq and drivers call this way (`pg_catalog.lo_open`, `lo_close`, `loread`, `lowrite`, `lo_lseek`, `lo_lseek64`, `lo_creat`, `lo_create`, `lo_tell`, `lo_tell64`, `lo_truncate`, `lo_truncate64`, `lo_unlink`) or a function named in the policy. Every other `FunctionCall`, a malformed one, and an unknown OID get `ERROR` SQLSTATE `42501` in strict and audit mode alike; the refusal goes to the log and to the audit trail (`"protocol_msg": "FunctionCall"`, decision `BLOCK`) and counts as `FUNCTION_CALL_DENIED` in `/metrics`. Large objects used from SQL (pgx's `LargeObjects`, `SELECT lo_open(...)`) are ordinary queries and are not affected.
@@ -102,6 +112,13 @@ Allow more functions with the policy key `allow_function_calls` or `--allow-func
 - Before the backend sends `AuthenticationOk`, client messages over 64 KiB are refused with SQLSTATE `08P01` and the connection is closed. PostgreSQL itself refuses authentication messages over 65535 bytes.
 - After login, client messages are capped at 64 MB, except `CopyData`, which may be up to 1 GiB (PostgreSQL's own limit). `CopyData` over 64 KiB is streamed to the server as it arrives: one 60 MB `CopyData` used to allocate 122 MB in Pyx and now allocates 65 KiB, and an 80 MB one, which used to close the connection, goes through with 76 KiB.
 - Backend-to-client messages are capped by `--max-backend-message` (default `1GiB`, PostgreSQL's own limit on one value). Bodies over 64 KiB that Pyx does not need to parse, such as large `DataRow` and `CopyData` messages, are streamed to the client as they arrive instead of being buffered, so a large result row costs Pyx a copy buffer, not its size.
+
+## Timeouts and Failures
+
+- A client has 60 seconds to log in (PostgreSQL's default `authentication_timeout`). Pyx connects to the backend only after a valid startup packet, so connections that say nothing hold no PostgreSQL slot.
+- Running out of file descriptors makes Pyx wait and retry instead of stopping. An internal error closes the connection it happened on, not the proxy.
+- Each audit record is one appended write. If a write fails (a full disk), Pyx logs it once, counts the lost records in `audit_write_errors` in `/metrics`, and goes on relaying. `--report-json` replaces its file atomically.
+- On SIGINT or SIGTERM Pyx closes all connections at once; it does not wait for running queries.
 
 ## Login Checks
 
@@ -152,7 +169,7 @@ cat migration.sql | ./bin/pyx --inspect-file - --policy policy.json --format jso
 ```
 
 ### Policy Configuration (`--policy`)
-`--copy-program` and `--copy-server-file` override the policy file, and `--allow-function-call` adds to its `allow_function_calls`. The table allowlist applies to `MERGE` targets but not to COPY policies.
+`--copy-program` and `--copy-server-file` override the policy file, and `--allow-function-call` adds to its `allow_function_calls`. The table allowlist applies to `MERGE` targets but not to COPY policies. Unknown keys and unknown rule names are errors.
 
 ```json
 {

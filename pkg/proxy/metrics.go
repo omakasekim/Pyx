@@ -1,15 +1,18 @@
 package proxy
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log"
 	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/omakasekim/Pyx/pkg/gatekeeper"
 )
@@ -44,6 +47,8 @@ type Metrics struct {
 	HazardsByType     map[gatekeeper.HazardType]uint64 `json:"hazards_by_type"`
 	InspectionLatency LatencyStats                     `json:"inspection_latency"`
 	BackendLatency    LatencyStats                     `json:"backend_latency"`
+	// AuditWriteErrors counts audit records that could not be written.
+	AuditWriteErrors uint64 `json:"audit_write_errors"`
 }
 
 // MarshalJSONReport formats Metrics as indented JSON.
@@ -239,19 +244,24 @@ func (c *metricsCollector) Snapshot() Metrics {
 }
 
 type auditLogger struct {
-	mu  sync.Mutex
-	enc *json.Encoder
+	mu     sync.Mutex
+	w      io.Writer
+	failed bool // the last write failed, perhaps halfway through a record
+	errors atomic.Uint64
 }
 
 func newAuditLogger(w io.Writer) *auditLogger {
 	if w == nil {
 		return nil
 	}
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	return &auditLogger{enc: enc}
+	return &auditLogger{w: w}
 }
 
+// maxAuditSQL caps the SQL text kept in one audit record, in bytes.
+const maxAuditSQL = 2048
+
+// Log appends one record with a single write, so a crash can lose the last
+// record but not damage earlier ones.
 func (a *auditLogger) Log(ev AuditEvent) {
 	if a == nil {
 		return
@@ -261,10 +271,45 @@ func (a *auditLogger) Log(ev AuditEvent) {
 	}
 	sum := sha256.Sum256([]byte(ev.SQL))
 	ev.SQLHash = hex.EncodeToString(sum[:8])
-	if len(ev.SQL) > 2048 {
-		ev.SQL = ev.SQL[:2048] + "...[truncated]"
+	if len(ev.SQL) > maxAuditSQL {
+		cut := maxAuditSQL
+		for cut > maxAuditSQL-utf8.UTFMax && !utf8.RuneStart(ev.SQL[cut]) {
+			cut--
+		}
+		ev.SQL = ev.SQL[:cut] + "...[truncated]"
 	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(ev)
+
 	a.mu.Lock()
-	_ = a.enc.Encode(ev)
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	if err == nil {
+		line := buf.Bytes()
+		if a.failed {
+			// Do not glue this record to what a failed write left behind.
+			line = append([]byte{'\n'}, line...)
+		}
+		_, err = a.w.Write(line)
+	}
+	if err != nil {
+		a.errors.Add(1)
+		if !a.failed {
+			log.Printf("[pyx] audit log write failed, records are being lost: %v", err)
+		}
+		a.failed = true
+		return
+	}
+	if a.failed {
+		log.Printf("[pyx] audit log is writable again")
+	}
+	a.failed = false
+}
+
+func (a *auditLogger) writeErrors() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.errors.Load()
 }
