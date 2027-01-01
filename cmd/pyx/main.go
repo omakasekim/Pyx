@@ -18,7 +18,7 @@ import (
 	"github.com/omakasekim/Pyx/pkg/proxy"
 )
 
-const Version = "0.7.0"
+const Version = "0.8.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -115,10 +115,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	// Standalone SQL inspection mode (inline or file/stdin)
-	if *inspectQuery != "" || *inspectFile != "" {
+	if explicitFlags["inspect"] || explicitFlags["inspect-file"] {
 		sqlText := *inspectQuery
 		source := "<inline>"
-		if *inspectFile != "" {
+		if *inspectFile != "" || !explicitFlags["inspect"] {
 			source = *inspectFile
 			var raw []byte
 			var err error

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -194,5 +195,28 @@ func TestReportFileIsReplacedWhole(t *testing.T) {
 	}
 	if left, _ := os.ReadDir(dir); len(left) != 1 {
 		t.Errorf("temporary files left behind: %v", left)
+	}
+}
+
+// --version said 0.7.0 in the 0.8.0 release.
+func TestVersionMatchesChangelog(t *testing.T) {
+	data, err := os.ReadFile("../../CHANGELOG.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^## \[(\d[^\]]*)\]`).FindSubmatch(data)
+	if m == nil || string(m[1]) != Version {
+		t.Fatalf("Version is %s, the newest CHANGELOG release is %q", Version, m)
+	}
+}
+
+// An empty --inspect (an unset shell variable) started the proxy and hung.
+func TestEmptyInspectDoesNotStartProxy(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := run([]string{"--inspect", "", "--listen", "256.0.0.1:1"}, strings.NewReader(""), &out, &errOut); code != 0 || !strings.Contains(out.String(), "Clean") {
+		t.Errorf("--inspect \"\": exit %d, %q %q", code, out.String(), errOut.String())
+	}
+	if code := run([]string{"--inspect-file", "", "--listen", "256.0.0.1:1"}, strings.NewReader(""), &out, &errOut); code != 2 {
+		t.Errorf("--inspect-file \"\": exit %d, want 2", code)
 	}
 }
