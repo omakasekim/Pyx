@@ -89,7 +89,7 @@ The extended protocol (`Parse`/`Bind`/`Execute`, as used by pgx, JDBC and libpq 
 
 When the server reports an error, Pyx counts the statements it completed first and replays the message up to the failed one: an implicit transaction is rolled back from its start (or from its last `COMMIT`), and an explicit block stays aborted until `ROLLBACK`. Messages the client pipelined after the failed one are applied again on top. Every case above is checked against PostgreSQL 16 and 17 in the end-to-end suite.
 
-A prepared statement is checked at `Parse`, again at `Bind`, and once more at `Execute` if a statement executed since the `Bind` changed the session (for example `SET lock_timeout = 0` run between binding and executing a DDL portal). A refusal for a message queued behind work still running on the server is held back and sent in order, just before the server's `ReadyForQuery` for it.
+A prepared statement is checked at `Parse`, again at `Bind`, and once more at `Execute` if a statement executed since the `Bind` changed the session (for example `SET lock_timeout = 0` run between binding and executing a DDL portal). A statement that passes only because of a `SET` the server has not answered yet waits for that answer, which costs a pipelining client one round trip. A refusal for a message queued behind work still running on the server is held back and sent in order, just before the server's `ReadyForQuery` for it.
 
 A `lock_timeout` given at connection time, as a startup parameter (`lock_timeout=2s` in a pgx DSN) or in `options=-c lock_timeout=2s`, counts as configured, and `RESET`, `SET ... TO DEFAULT` and `DISCARD ALL` return to it. Pyx cannot see a default set with `ALTER ROLE`, `ALTER DATABASE` or in `postgresql.conf`, and still asks for a timeout there. PostgreSQL keeps `lock_timeout` in whole milliseconds, so `'100us'` is 0, no timeout, and is treated so. If Pyx cannot read the value (`set_config('lock_timeout', $1, false)`, an expression), it assumes no timeout.
 
@@ -163,6 +163,9 @@ Inspect inline SQL strings, migration files, or stdin in CI pipelines and pre-co
 
 # Inspect a SQL migration file as JSON with a lock_timeout cap
 ./bin/pyx --inspect-file db/migrations/0042.sql --max-lock-timeout 5s --format json
+
+# psql scripts and pg_dump output work too: meta-commands and inline COPY data are skipped
+./bin/pyx --inspect-file dump.sql
 
 # Inspect from stdin using a policy file
 cat migration.sql | ./bin/pyx --inspect-file - --policy policy.json --format json

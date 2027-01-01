@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - in `DO` blocks: the query of `FOR r IN DELETE ... RETURNING ... LOOP` and `FOR r IN EXECUTE '...' LOOP`, and `EXECUTE ('...')`.
 - `lock_timeout` changes Pyx missed, after which locking DDL passed: `set_config` in a parenthesized query, `EXPLAIN ANALYZE`, `COPY (...) TO` or `CREATE TABLE ... AS`; `U&"..."` and `U&'...'` names; the end of `SET LOCAL` at `PREPARE TRANSACTION` and at a `COMMIT` in a `DO` block; a `ROLLBACK` in a `DO` block; and a `ROLLBACK` after a `COMMIT` in the same message (`BEGIN; ...; COMMIT; SET lock_timeout = '2s'; ROLLBACK`).
 - `SET lock_timeout = 1_000_000` was read as 1 ms and passed `max_lock_timeout`. Hexadecimal, octal, binary and grouped numbers are now read as PostgreSQL 16 does.
+- DDL that the server ran without a `lock_timeout` although Pyx had checked it. Fuzzing Pyx in front of PostgreSQL 16 with pipelined messages found these:
+  - a `SET lock_timeout` or a locking statement sent before the answer to an earlier message arrived was judged as if that message would succeed. A statement that passes only because of an unanswered `SET` now waits for the answer;
+  - Pyx took the text of a prepared statement from the last `Parse` or `Close` it forwarded, also when the server had rejected or skipped that message, and looked a portal's text up at `Execute` instead of at `Bind`. It now follows `ParseComplete` and `CloseComplete`;
+  - `DISCARD ALL` in a pipeline is committed at once, so a later error no longer brings the old `lock_timeout` back in Pyx.
 
 ### Fixed
 - `--inspect-file` called psql scripts clean without reading all of them. A byte-order mark or a `\set` line hid the first statement, and one quote in inline `COPY ... FROM STDIN` data (as `pg_dump` writes it) hid everything after it. Meta-commands and COPY data are now recognised, and line numbers stay those of the file.

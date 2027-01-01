@@ -22,6 +22,8 @@ type segment struct {
 type pendingQuery struct {
 	startedAt time.Time
 	segs      []segment
+	// ops holds the Parse and Close messages the backend has not acknowledged.
+	ops []stmtOp
 	// after is the session state Pyx assumed once this work succeeds.
 	after *gatekeeper.SessionState
 	// done counts statements the backend completed (CommandComplete,
@@ -37,6 +39,9 @@ type pendingQuery struct {
 	// inCopy is set while the server reads COPY data for an extended-protocol
 	// COPY in this batch and the client has not ended it: it ignores Sync then.
 	inCopy bool
+	// copyIn is set when the server answered with CopyInResponse: it now waits
+	// for the client, so nothing may wait for it.
+	copyIn bool
 	// copyEnded is set once the client sent CopyDone or CopyFail for it.
 	copyEnded bool
 }
@@ -47,8 +52,17 @@ func (q *pendingQuery) ignoresSync() bool {
 	return q.lookup == nil && !q.copyEnded && len(q.segs) > 0 && !q.segs[len(q.segs)-1].simple
 }
 
+// stmtOp is a forwarded Parse or Close. It takes effect when the backend acknowledges it: the backend rejects a Parse of a
+// name in use and skips every message after an error.
+type stmtOp struct {
+	kind byte // 'P' for a Parse; 'S' or 'p' for a Close of a statement or portal
+	name string
+	sql  string
+}
+
 type portalInfo struct {
 	stmt string
+	sql  string // the statement's text at Bind; a later Parse does not change it
 	gen  uint64 // stateGen when the portal was bound and inspected
 }
 
@@ -65,6 +79,9 @@ type connSession struct {
 	startupDone atomic.Bool
 	// lookupsQueued counts catalog lookups in pending.
 	lookupsQueued atomic.Int32
+	// progress is signalled when the backend settles or starts reading COPY
+	// data for the oldest pending work.
+	progress chan struct{}
 	// backendGone is closed when the backend pump returns.
 	backendGone chan struct{}
 
@@ -76,9 +93,10 @@ type connSession struct {
 	confirmed  *gatekeeper.SessionState
 	sqlSession *gatekeeper.SessionState
 	// stateGen changes whenever sqlSession does.
-	stateGen      uint64
-	pending       []*pendingQuery
-	open          *pendingQuery // extended messages forwarded since the last Sync
+	stateGen uint64
+	pending  []*pendingQuery
+	open     *pendingQuery // extended messages forwarded since the last Sync
+	// preparedStmts holds the statements the backend has acknowledged.
 	preparedStmts map[string]string
 	portals       map[string]portalInfo
 
@@ -101,6 +119,7 @@ func newConnSession(clientAddr string) *connSession {
 		open:          &pendingQuery{},
 		preparedStmts: make(map[string]string),
 		portals:       make(map[string]portalInfo),
+		progress:      make(chan struct{}, 1),
 		backendGone:   make(chan struct{}),
 	}
 }
@@ -152,6 +171,40 @@ func (cs *connSession) snapshot() (*gatekeeper.SessionState, uint64) {
 	return cs.sqlSession.Clone(), cs.stateGen
 }
 
+func (cs *connSession) signalProgress() {
+	select {
+	case cs.progress <- struct{}{}:
+	default:
+	}
+}
+
+// stateUnsettled reports whether the speculative state rests on work the
+// backend has not answered yet and that may still fail.
+func (cs *connSession) stateUnsettled() bool {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	if len(cs.pending) > 0 && cs.pending[0].copyIn {
+		return false
+	}
+	for _, q := range cs.pending {
+		if !q.after.Equal(cs.confirmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitSettled returns once stateUnsettled is false or the backend is gone.
+func (cs *connSession) waitSettled() {
+	for cs.stateUnsettled() {
+		select {
+		case <-cs.progress:
+		case <-cs.backendGone:
+			return
+		}
+	}
+}
+
 // queueLocked closes the open extended work, adds seg (if any) and queues it
 // for the next ReadyForQuery. Callers hold stateMu and have already applied
 // the work to sqlSession.
@@ -163,6 +216,65 @@ func (cs *connSession) queueLocked(deferred *gatekeeper.Hazard) {
 	q.after = cs.sqlSession.Clone()
 	cs.pending = append(cs.pending, q)
 	cs.stateGen++
+}
+
+// forwardStmtOp records a Parse or a Close.
+func (cs *connSession) forwardStmtOp(op stmtOp) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	cs.open.ops = append(cs.open.ops, op)
+}
+
+// statementSQL returns the text the prepared statement name has when the
+// backend gets to a Bind sent now, or "" if Pyx knows none. A Parse in the same
+// batch settles it, because the Bind is skipped if that Parse fails. One in an
+// earlier batch may fail and leave the old text, so Pyx waits for its answer.
+func (cs *connSession) statementSQL(name string) string {
+	for {
+		sql, settled := cs.lookupStatement(name)
+		if settled {
+			return sql
+		}
+		select {
+		case <-cs.progress:
+		case <-cs.backendGone:
+			return sql
+		}
+	}
+}
+
+func (cs *connSession) lookupStatement(name string) (sql string, settled bool) {
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	for i := len(cs.open.ops) - 1; i >= 0; i-- {
+		if op := cs.open.ops[i]; op.name == name && op.kind != 'p' {
+			return op.sql, true
+		}
+	}
+	sql, settled = cs.preparedStmts[name], true
+	for _, q := range cs.pending {
+		for _, op := range q.ops {
+			if op.name == name && op.kind != 'p' {
+				sql, settled = op.sql, false
+			}
+		}
+	}
+	return sql, settled || cs.pending[0].copyIn
+}
+
+// acknowledgeLocked applies the oldest Parse or Close of q.
+func (cs *connSession) acknowledgeLocked(q *pendingQuery) {
+	if len(q.ops) == 0 {
+		return
+	}
+	op := q.ops[0]
+	q.ops = q.ops[1:]
+	switch op.kind {
+	case 'P':
+		cs.preparedStmts[op.name] = op.sql
+	case 'S':
+		delete(cs.preparedStmts, op.name)
+	}
 }
 
 // forwardSimple records an allowed simple query.
@@ -200,8 +312,10 @@ func (cs *connSession) forwardSync(deferred *gatekeeper.Hazard) {
 func (cs *connSession) noteCopyIn() {
 	cs.stateMu.Lock()
 	defer cs.stateMu.Unlock()
+	defer cs.signalProgress()
 	for len(cs.pending) > 0 {
 		q := cs.pending[0]
+		q.copyIn = true
 		if !q.ignoresSync() {
 			return
 		}
@@ -212,6 +326,7 @@ func (cs *connSession) noteCopyIn() {
 			next = cs.pending[0]
 		}
 		next.segs = append(q.segs, next.segs...)
+		next.ops = append(q.ops, next.ops...)
 		next.done += q.done
 		if next.deferredErr == nil {
 			next.deferredErr = q.deferredErr
@@ -246,7 +361,8 @@ func (cs *connSession) noteResponse(pktType byte) {
 	case backendCopyInResponse:
 		cs.noteCopyIn()
 		return
-	case protocol.BackendCommandComplete, protocol.BackendEmptyQueryResponse, protocol.BackendPortalSuspended, protocol.BackendErrorResponse:
+	case protocol.BackendCommandComplete, protocol.BackendEmptyQueryResponse, protocol.BackendPortalSuspended, protocol.BackendErrorResponse,
+		protocol.BackendParseComplete, protocol.BackendCloseComplete:
 	default:
 		return
 	}
@@ -256,11 +372,14 @@ func (cs *connSession) noteResponse(pktType byte) {
 		q = cs.pending[0]
 	}
 	if !q.failed {
-		if pktType == protocol.BackendErrorResponse {
+		switch pktType {
+		case protocol.BackendErrorResponse:
 			q.failed = true
 			q.inCopy = false
 			q.failAt = q.done
-		} else {
+		case protocol.BackendParseComplete, protocol.BackendCloseComplete:
+			cs.acknowledgeLocked(q)
+		default:
 			q.done++
 		}
 	}
@@ -272,6 +391,7 @@ func (cs *connSession) noteResponse(pktType byte) {
 // the confirmed state, and the speculative state is rebuilt on top of it when
 // it differs from what Pyx assumed.
 func (cs *connSession) settleLocked(txStatus byte, statusOK bool) *pendingQuery {
+	defer cs.signalProgress()
 	var head *pendingQuery
 	if len(cs.pending) > 0 {
 		head = cs.pending[0]

@@ -672,12 +672,7 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 
 			query, qErr := pkt.ExtractQuery()
 			if qErr == nil && query != "" {
-				snap, _ := sess.snapshot()
-
-				t0 := time.Now()
-				hazards := s.gk.InspectWithSession(query, snap)
-				inspectDur := time.Since(t0)
-				s.collector.inspectionLatency.Observe(inspectDur)
+				hazards, inspectDur, _ := s.inspect(sess, query)
 
 				if len(hazards) > 0 {
 					s.collector.RecordHazards(hazards)
@@ -725,12 +720,7 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 
 			stmtName, query, _, pErr := pkt.ExtractParse()
 			if pErr == nil && query != "" {
-				snap, _ := sess.snapshot()
-
-				t0 := time.Now()
-				hazards := s.gk.InspectWithSession(query, snap)
-				inspectDur := time.Since(t0)
-				s.collector.inspectionLatency.Observe(inspectDur)
+				hazards, inspectDur, _ := s.inspect(sess, query)
 
 				if len(hazards) > 0 {
 					s.collector.RecordHazards(hazards)
@@ -758,9 +748,7 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 				}
 			}
 			if pErr == nil {
-				sess.stateMu.Lock()
-				sess.preparedStmts[stmtName] = query
-				sess.stateMu.Unlock()
+				sess.forwardStmtOp(stmtOp{kind: 'P', name: stmtName, sql: query})
 			}
 
 			sess.extendedForwarded = true
@@ -774,9 +762,7 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			}
 
 			if portalName, stmtName, bErr := pkt.ExtractBind(); bErr == nil {
-				sess.stateMu.Lock()
-				sql := sess.preparedStmts[stmtName]
-				sess.stateMu.Unlock()
+				sql := sess.statementSQL(stmtName)
 				blocked, gen, err := s.reinspect(client, sess, "Bind", stmtName, sql)
 				if err != nil {
 					return err
@@ -785,7 +771,7 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 					continue
 				}
 				sess.stateMu.Lock()
-				sess.portals[portalName] = portalInfo{stmt: stmtName, gen: gen}
+				sess.portals[portalName] = portalInfo{stmt: stmtName, sql: sql, gen: gen}
 				sess.stateMu.Unlock()
 			}
 
@@ -803,14 +789,12 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 			if portalName, _, eErr := pkt.ExtractExecute(); eErr == nil {
 				sess.stateMu.Lock()
 				portal, known := sess.portals[portalName]
-				if known {
-					sql = sess.preparedStmts[portal.stmt]
-				}
+				sql = portal.sql
 				stale := known && portal.gen != sess.stateGen
 				sess.stateMu.Unlock()
 				// Statements executed since the Bind may have changed what this
 				// one would be checked against (a SET lock_timeout = 0, say).
-				if stale && sql != "" {
+				if stale {
 					blocked, _, err := s.reinspect(client, sess, "Execute", portal.stmt, sql)
 					if err != nil {
 						return err
@@ -841,13 +825,14 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 				continue
 			}
 			if targetType, name, cErr := pkt.ExtractClose(); cErr == nil {
-				sess.stateMu.Lock()
 				if targetType == 'S' {
-					delete(sess.preparedStmts, name)
+					sess.forwardStmtOp(stmtOp{kind: 'S', name: name})
 				} else if targetType == 'P' {
+					sess.forwardStmtOp(stmtOp{kind: 'p', name: name})
+					sess.stateMu.Lock()
 					delete(sess.portals, name)
+					sess.stateMu.Unlock()
 				}
-				sess.stateMu.Unlock()
 			}
 			sess.extendedForwarded = true
 			if _, writeErr := pkt.WriteTo(backend); writeErr != nil {
@@ -904,21 +889,37 @@ func (s *Server) pumpClientToBackend(clientReader io.Reader, client, backend net
 	}
 }
 
+// inspect checks sql against the session state, and returns the generation of
+// that state. A statement that passes only because of a SET the backend has not
+// answered yet waits for the answer: if the SET failed, the statement would run
+// without the timeout.
+func (s *Server) inspect(sess *connSession, sql string) ([]gatekeeper.Hazard, time.Duration, uint64) {
+	snap, gen := sess.snapshot()
+	t0 := time.Now()
+	hazards := s.gk.InspectWithSession(sql, snap)
+	inspectDur := time.Since(t0)
+	if block, _ := s.gk.ShouldBlock(hazards); !block && sess.stateUnsettled() {
+		if needsState, _ := s.gk.ShouldBlock(s.gk.Inspect(sql)); needsState {
+			sess.waitSettled()
+			snap, gen = sess.snapshot()
+			t0 = time.Now()
+			hazards = s.gk.InspectWithSession(sql, snap)
+			inspectDur = time.Since(t0)
+		}
+	}
+	s.collector.inspectionLatency.Observe(inspectDur)
+	return hazards, inspectDur, gen
+}
+
 // reinspect checks a prepared statement again against the current session
 // state before a Bind or Execute is forwarded. It reports whether the message
 // was refused, and the state generation it was checked against.
 func (s *Server) reinspect(client net.Conn, sess *connSession, protoMsg, stmtName, sql string) (bool, uint64, error) {
-	snap, gen := sess.snapshot()
 	if sql == "" {
+		_, gen := sess.snapshot()
 		return false, gen, nil
 	}
-	t0 := time.Now()
-	hazards := s.gk.InspectWithSession(sql, snap)
-	inspectDur := time.Since(t0)
-	s.collector.inspectionLatency.Observe(inspectDur)
-	if len(hazards) == 0 {
-		return false, gen, nil
-	}
+	hazards, inspectDur, gen := s.inspect(sess, sql)
 	block, h := s.gk.ShouldBlock(hazards)
 	if !block {
 		return false, gen, nil
