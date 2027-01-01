@@ -283,9 +283,10 @@ func (g *Gatekeeper) InspectWithSession(sql string, session *SessionState) []Haz
 	return hazards
 }
 
-// BuildReport evaluates sql and returns a structured InspectReport.
+// BuildReport evaluates sql, which may be a psql script, and returns a
+// structured InspectReport.
 func (g *Gatekeeper) BuildReport(sql, source string) InspectReport {
-	stmts := LexStatements(sql)
+	stmts := LexStatements(withoutCopyData(sql))
 	working := NewSessionState()
 	working.BeginMessage(len(stmts))
 	hazards := make([]Hazard, 0)

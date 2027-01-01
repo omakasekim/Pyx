@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SET lock_timeout = 1_000_000` was read as 1 ms and passed `max_lock_timeout`. Hexadecimal, octal, binary and grouped numbers are now read as PostgreSQL 16 does.
 
 ### Fixed
+- `--inspect-file` called psql scripts clean without reading all of them. A byte-order mark or a `\set` line hid the first statement, and one quote in inline `COPY ... FROM STDIN` data (as `pg_dump` writes it) hid everything after it. Meta-commands and COPY data are now recognised, and line numbers stay those of the file.
 - `--version` and the startup log said 0.7.0 in the 0.8.0 release.
 - `--inspect ""`, for example from an unset shell variable, started the proxy and hung a CI job. An empty string is now inspected, and `--inspect-file ""` is an error.
 - The statements in an SQL-standard function body (`BEGIN ATOMIC ... END`) were checked as if they ran, and its `END` counted as `COMMIT`, so DDL after it was refused for a missing `lock_timeout`.

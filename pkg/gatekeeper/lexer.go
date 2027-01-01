@@ -44,7 +44,8 @@ type Statement struct {
 // dollar-quoted strings, and double-quoted identifiers as distinct tokens,
 // then splits the stream into top-level semicolon-delimited statements.
 func LexStatements(sql string) []Statement {
-	tokens := lexTokens(sql)
+	// psql drops a byte-order mark at the start of a file; the server rejects it.
+	tokens := lexTokens(strings.TrimPrefix(sql, "\ufeff"))
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -164,6 +165,15 @@ func lexTokens(sql string) []Token {
 				}
 				i++
 			}
+			continue
+		}
+
+		if ch == '\\' {
+			length, ends := psqlCommand(sql[i:])
+			if ends {
+				tokens = append(tokens, Token{Kind: TokSemi, Raw: ";", Upper: ";", Line: line})
+			}
+			i += length
 			continue
 		}
 
