@@ -5,7 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.1] - 2027-01-02
+
+### Changed, please check before you upgrade
+- Strict mode refuses statements that 0.8.0 let through. They do what a rule already forbids, but an application or migration that relied on them now gets an error. Run it in audit mode first, or check its files with `--inspect-file`; the forms are listed under Security.
+- A locking statement pipelined behind a `SET lock_timeout` that the server has not answered yet waits for that answer, which costs one round trip to the server.
 
 ### Security
 - Statements that passed although they do what a rule forbids, each confirmed on PostgreSQL 16:

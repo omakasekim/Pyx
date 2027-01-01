@@ -18,7 +18,7 @@ import (
 	"github.com/omakasekim/Pyx/pkg/proxy"
 )
 
-const Version = "0.8.0"
+const Version = "0.8.1"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
