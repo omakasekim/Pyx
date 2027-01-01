@@ -53,6 +53,7 @@ func LexStatements(sql string) []Statement {
 	// so splitting allocates nothing per token.
 	var stmts []Statement
 	parenDepth := 0
+	inBody := false // between BEGIN ATOMIC and END of a CREATE FUNCTION
 	start := 0
 
 	flush := func(end int) {
@@ -68,6 +69,19 @@ func LexStatements(sql string) []Statement {
 
 	for i, tok := range tokens {
 		switch tok.Kind {
+		case TokWord:
+			// The ';' inside an SQL-standard function body do not end the CREATE.
+			// Each body statement ends with one, so the END that closes the body
+			// follows a ';', and the END of a CASE or an alias "end" never does.
+			if parenDepth > 0 || i == start {
+				continue
+			}
+			prev := tokens[i-1]
+			if !inBody {
+				inBody = tok.Upper == "ATOMIC" && isWord(prev, "BEGIN") && createsRoutine(tokens[start:i])
+			} else if tok.Upper == "END" && (prev.Kind == TokSemi || isWord(prev, "ATOMIC")) {
+				inBody = false
+			}
 		case TokLParen:
 			parenDepth++
 		case TokRParen:
@@ -75,13 +89,25 @@ func LexStatements(sql string) []Statement {
 				parenDepth--
 			}
 		case TokSemi:
-			if parenDepth == 0 {
+			if parenDepth == 0 && !inBody {
 				flush(i)
 			}
 		}
 	}
 	flush(len(tokens))
 	return stmts
+}
+
+// createsRoutine reports whether t starts CREATE [OR REPLACE] FUNCTION or PROCEDURE.
+func createsRoutine(t []Token) bool {
+	if !isWord(t[0], "CREATE") {
+		return false
+	}
+	i := 1
+	if len(t) > 3 && isWord(t[1], "OR") && isWord(t[2], "REPLACE") {
+		i = 3
+	}
+	return i < len(t) && (isWord(t[i], "FUNCTION") || isWord(t[i], "PROCEDURE"))
 }
 
 func lexTokens(sql string) []Token {
@@ -91,6 +117,7 @@ func lexTokens(sql string) []Token {
 	n := len(sql)
 	i := 0
 	line := 1
+	var unicode []int // indexes of U& literals
 
 	for i < n {
 		ch := sql[i]
@@ -137,6 +164,13 @@ func lexTokens(sql string) []Token {
 				}
 				i++
 			}
+			continue
+		}
+
+		// Unicode escapes: U&'...' and U&"..." [UESCAPE 'c']
+		if (ch == 'U' || ch == 'u') && i+2 < n && sql[i+1] == '&' && (sql[i+2] == '\'' || sql[i+2] == '"') {
+			unicode = append(unicode, len(tokens))
+			i += 2
 			continue
 		}
 
@@ -307,7 +341,17 @@ func lexTokens(sql string) []Token {
 		// Numeric literal
 		if isASCIIDigit(ch) {
 			start := i
-			for i < n && isASCIIDigit(sql[i]) {
+			if j := i + 2; j < n && ch == '0' && strings.IndexByte("xXoObB", sql[i+1]) >= 0 && isHexDigit(sql[j]) {
+				// PostgreSQL 16: 0x1F, 0o17, 0b11, digits grouped with _
+				for j < n && (isHexDigit(sql[j]) || sql[j] == '_') {
+					j++
+				}
+				raw := sql[start:j]
+				tokens = append(tokens, Token{Kind: TokNumber, Raw: raw, Upper: raw, Line: line})
+				i = j
+				continue
+			}
+			for i < n && (isASCIIDigit(sql[i]) || sql[i] == '_' && i+1 < n && isASCIIDigit(sql[i+1])) {
 				i++
 			}
 			if i < n && sql[i] == '.' && i+1 < n && isASCIIDigit(sql[i+1]) {
@@ -363,7 +407,64 @@ func lexTokens(sql string) []Token {
 		i++
 	}
 
+	if len(unicode) > 0 {
+		tokens = decodeUnicodeLiterals(tokens, unicode)
+	}
 	return tokens
+}
+
+// decodeUnicodeLiterals resolves the \XXXX and \+XXXXXX escapes of the U&
+// literals at the given indexes and drops their UESCAPE clauses.
+func decodeUnicodeLiterals(tokens []Token, at []int) []Token {
+	out := tokens[:0]
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if len(at) > 0 && at[0] == i {
+			at = at[1:]
+			esc := byte('\\')
+			if i+2 < len(tokens) && isWord(tokens[i+1], "UESCAPE") && tokens[i+2].Kind == TokString && len(tokens[i+2].Raw) == 1 {
+				esc = tokens[i+2].Raw[0]
+				i += 2
+			}
+			tok.Raw = decodeUnicode(tok.Raw, esc)
+			tok.Upper = strings.ToUpper(tok.Raw)
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func decodeUnicode(s string, esc byte) string {
+	if strings.IndexByte(s, esc) < 0 {
+		return s
+	}
+	var sb strings.Builder
+	for i := 0; i < len(s); {
+		if s[i] != esc {
+			sb.WriteByte(s[i])
+			i++
+			continue
+		}
+		if i+1 < len(s) && s[i+1] == esc {
+			sb.WriteByte(esc)
+			i += 2
+			continue
+		}
+		from, width := i+1, 4
+		if from < len(s) && s[from] == '+' {
+			from, width = from+1, 6
+		}
+		if from+width <= len(s) {
+			if v, err := strconv.ParseUint(s[from:from+width], 16, 32); err == nil {
+				sb.WriteRune(rune(v))
+				i = from + width
+				continue
+			}
+		}
+		sb.WriteByte(esc) // not an escape: the server rejects the literal
+		i++
+	}
+	return sb.String()
 }
 
 // unescape decodes the backslash escape at the start of s (which holds at least
@@ -468,6 +569,10 @@ func matchDollarTag(s string) (tag string, length int, ok bool) {
 
 func isASCIIDigit(b byte) bool {
 	return b >= '0' && b <= '9'
+}
+
+func isHexDigit(b byte) bool {
+	return isASCIIDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 func isIdentStart(b byte) bool {

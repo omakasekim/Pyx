@@ -21,11 +21,7 @@ func (g *Gatekeeper) inspectMerge(tokens []Token, stmt Statement, out *[]Hazard)
 	if len(tokens) < 3 || !isWord(tokens[1], "INTO") {
 		return
 	}
-	i := 2
-	if i < len(tokens) && isWord(tokens[i], "ONLY") {
-		i++
-	}
-	table, next := parseTableName(tokens, i)
+	table, next := parseRelation(tokens, 2)
 	if table == "" || g.isTableAllowlisted(table) {
 		return
 	}
@@ -209,42 +205,13 @@ func findTopLevelWordCase(tokens []Token, start int, upper string) int {
 // isContradiction reports whether a predicate is unconditionally false or NULL
 // (FALSE, NULL, NOT TRUE, 1=0, 'a'='b'), the mirror of isTautology.
 func isContradiction(tokens []Token) bool {
-	tokens = stripOuterParens(tokens)
-	if len(tokens) == 0 {
-		return false
-	}
-	if or := splitTopLevelKeyword(tokens, "OR"); len(or) > 1 {
-		for _, b := range or {
-			if !isContradiction(b) {
-				return false
-			}
-		}
-		return true
-	}
-	if and := splitTopLevelKeyword(tokens, "AND"); len(and) > 1 {
-		for _, b := range and {
-			if isContradiction(b) {
-				return true
-			}
-		}
-		return false
-	}
-	switch len(tokens) {
-	case 1:
-		return isWord(tokens[0], "FALSE") || isWord(tokens[0], "NULL")
-	case 2:
-		return isWord(tokens[0], "NOT") && isWord(tokens[1], "TRUE")
-	case 3:
-		if tokens[1].Kind == TokOp && constComparable(tokens[0], tokens[2]) {
-			return !evalConstComparison(tokens[0], tokens[1].Raw, tokens[2])
-		}
-	}
-	return false
+	return evalPredicate(tokens, 0)&mayTrue == 0
 }
 
 func constComparable(a, b Token) bool {
 	switch {
-	case a.Kind == TokNumber && b.Kind == TokNumber:
+	case a.Kind == TokNumber && (b.Kind == TokNumber || b.Kind == TokString),
+		a.Kind == TokString && b.Kind == TokNumber: // 1='1' compares numbers
 		_, e1 := strconv.ParseFloat(a.Raw, 64)
 		_, e2 := strconv.ParseFloat(b.Raw, 64)
 		return e1 == nil && e2 == nil

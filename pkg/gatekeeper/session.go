@@ -1,6 +1,7 @@
 package gatekeeper
 
 import (
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +37,9 @@ type SessionState struct {
 	// new block. implicitStart holds the settings when that block began.
 	implicit      bool
 	implicitStart lockTimeoutState
+	// multi is set while a simple query of more than one statement runs: what
+	// follows the COMMIT or ROLLBACK of a block in it is an implicit block again.
+	multi bool
 }
 
 type lockTimeoutState struct {
@@ -181,13 +185,21 @@ func (s *SessionState) ApplySQL(sql string) {
 // transaction block. Inside an open extended-protocol pipeline the pipeline's
 // implicit block continues.
 func (s *SessionState) BeginMessage(n int) {
-	if s == nil || s.implicit {
+	if s == nil {
 		return
 	}
-	s.implicit = n > 1 && !s.InTransaction
-	if s.implicit {
-		s.implicitStart = s.captureLockTimeout()
+	s.multi = n > 1
+	s.openImplicit()
+}
+
+// openImplicit starts an implicit block for the next statement of a
+// multi-statement message, unless a block is open.
+func (s *SessionState) openImplicit() {
+	if !s.multi || s.implicit || s.InTransaction {
+		return
 	}
+	s.implicit = true
+	s.implicitStart = s.captureLockTimeout()
 }
 
 // EndMessage ends a simple-query message. Outside an explicit block the
@@ -197,6 +209,7 @@ func (s *SessionState) EndMessage() {
 		return
 	}
 	s.implicit = false
+	s.multi = false
 	if !s.InTransaction {
 		s.ResetLocal()
 	}
@@ -280,7 +293,12 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 	if s == nil || len(tokens) == 0 {
 		return
 	}
+	s.openImplicit()
 	first := tokens[0]
+	if first.Kind == TokLParen {
+		s.applySetConfig(tokens) // a parenthesized query
+		return
+	}
 	if first.Kind != TokWord {
 		return
 	}
@@ -364,6 +382,9 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 		// Connection pools send DISCARD ALL, which includes RESET ALL.
 		if len(tokens) >= 2 && isWord(tokens[1], "ALL") {
 			s.restoreLockTimeout(lockTimeoutState{})
+			// PostgreSQL commits it at once, so a later error in the same
+			// pipeline does not bring the old settings back.
+			s.implicitStart = s.captureLockTimeout()
 		}
 		return
 
@@ -375,9 +396,31 @@ func (s *SessionState) ApplyTokens(tokens []Token) {
 		s.applySetConfig(tokens)
 		return
 
+	case "COPY":
+		s.applySetConfig(tokens)
+		return
+
+	case "CREATE":
+		s.applySetConfig(createTableQuery(tokens))
+		return
+
+	case "EXPLAIN":
+		if inner, executes := unwrapExecutedStatement(tokens); executes {
+			s.ApplyTokens(inner)
+		}
+		return
+
+	case "PREPARE":
+		// PREPARE TRANSACTION ends the block like COMMIT.
+		if len(tokens) >= 2 && isWord(tokens[1], "TRANSACTION") {
+			s.endTransactionStatement(tokens, !s.TxFailed)
+		}
+		return
+
 	case "DO":
+		start := s.captureLockTimeout()
 		for _, st := range doStatements(tokens, 0) {
-			s.applyDoStatement(st.Tokens)
+			s.applyDoStatement(st.Tokens, &start)
 		}
 		return
 	}
@@ -446,7 +489,7 @@ func (s *SessionState) applySetLockTimeout(tokens []Token) {
 	if valTok.Kind == TokWord && valTok.Upper == "DEFAULT" {
 		dur, ok = s.DefaultLockTimeout, true
 	} else if valTok.Kind == TokString || valTok.Kind == TokNumber {
-		dur, ok = ParsePGDuration(valTok.Raw)
+		dur, ok = parseTimeoutToken(valTok)
 	}
 	if !ok {
 		// A value Pyx cannot read might be anything: assume no timeout. If the
@@ -454,6 +497,18 @@ func (s *SessionState) applySetLockTimeout(tokens []Token) {
 		dur = 0
 	}
 	s.setLockTimeout(dur, isLocal)
+}
+
+// parseTimeoutToken reads a lock_timeout value. An SQL number may be written in
+// hex, octal or binary and have its digits grouped with underscores.
+func parseTimeoutToken(t Token) (time.Duration, bool) {
+	if t.Kind == TokNumber {
+		if n, err := strconv.ParseInt(t.Raw, 0, 32); err == nil && len(t.Raw) > 1 && t.Raw[0] == '0' && !isASCIIDigit(t.Raw[1]) {
+			return time.Duration(n) * time.Millisecond, true
+		}
+		return ParsePGDuration(strings.ReplaceAll(t.Raw, "_", ""))
+	}
+	return ParsePGDuration(t.Raw)
 }
 
 func (s *SessionState) setLockTimeout(dur time.Duration, isLocal bool) {
@@ -492,7 +547,7 @@ func (s *SessionState) applySetConfig(tokens []Token) {
 		}
 		dur, ok := time.Duration(0), false
 		if v := args[1]; isLiteral(v) {
-			dur, ok = ParsePGDuration(v[0].Raw)
+			dur, ok = parseTimeoutToken(v[0])
 		}
 		if !ok {
 			dur = 0

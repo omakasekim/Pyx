@@ -7,9 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Statements that passed although they do what a rule forbids, each confirmed on PostgreSQL 16:
+  - `CREATE TABLE ... AS WITH d AS (DELETE FROM t RETURNING *) ...`, a parenthesized `(WITH d AS (DELETE ...) SELECT ...)`, and the statement or CTEs after a `SEARCH` or `CYCLE` clause;
+  - `DELETE FROM ONLY (t)`, `UPDATE ONLY (t)`, `MERGE INTO ONLY (t)`, `TRUNCATE scratch, ONLY (users)` with only `scratch` allowlisted, and type changes in `ALTER TABLE t * ...` and `ALTER TABLE ONLY (t) ...`;
+  - constant predicates with `NOT (...)`, parenthesized operands, `IS [NOT] TRUE/FALSE/NULL` or a quoted number (`NOT (1=0)`, `(1)=(1)`, `'1'=1`);
+  - `VACUUM (FULL off, FULL)` and `VACUUM ("full")`; `ADD COLUMN ... DEFAULT "random"()`;
+  - in `DO` blocks: the query of `FOR r IN DELETE ... RETURNING ... LOOP` and `FOR r IN EXECUTE '...' LOOP`, and `EXECUTE ('...')`.
+- `lock_timeout` changes Pyx missed, after which locking DDL passed: `set_config` in a parenthesized query, `EXPLAIN ANALYZE`, `COPY (...) TO` or `CREATE TABLE ... AS`; `U&"..."` and `U&'...'` names; the end of `SET LOCAL` at `PREPARE TRANSACTION` and at a `COMMIT` in a `DO` block; a `ROLLBACK` in a `DO` block; and a `ROLLBACK` after a `COMMIT` in the same message (`BEGIN; ...; COMMIT; SET lock_timeout = '2s'; ROLLBACK`).
+- `SET lock_timeout = 1_000_000` was read as 1 ms and passed `max_lock_timeout`. Hexadecimal, octal, binary and grouped numbers are now read as PostgreSQL 16 does.
+
 ### Fixed
 - `--version` and the startup log said 0.7.0 in the 0.8.0 release.
 - `--inspect ""`, for example from an unset shell variable, started the proxy and hung a CI job. An empty string is now inspected, and `--inspect-file ""` is an error.
+- The statements in an SQL-standard function body (`BEGIN ATOMIC ... END`) were checked as if they ran, and its `END` counted as `COMMIT`, so DDL after it was refused for a missing `lock_timeout`.
 
 ## [0.8.0] - 2026-12-24
 

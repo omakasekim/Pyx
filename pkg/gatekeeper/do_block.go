@@ -36,18 +36,17 @@ func doStatements(tokens []Token, depth int) []Statement {
 		}
 		out = append(out, Statement{Line: toks[0].Line, Tokens: toks})
 	}
-	for _, st := range lexAt(body.Raw, body.Line) {
-		toks := stripControl(st.Tokens)
+	run := func(toks []Token) {
 		if len(toks) == 0 {
-			continue
+			return
 		}
 		if !isWord(toks[0], "EXECUTE") {
 			add(toks)
-			continue
+			return
 		}
 		lit, whole := executeLiteral(toks)
 		if lit == nil {
-			continue
+			return
 		}
 		for _, inner := range lexAt(lit.Raw, lit.Line) {
 			if !whole {
@@ -60,6 +59,9 @@ func doStatements(tokens []Token, depth int) []Statement {
 			}
 			add(inner.Tokens)
 		}
+	}
+	for _, st := range lexAt(body.Raw, body.Line) {
+		run(stripControl(st.Tokens, run))
 	}
 	return out
 }
@@ -75,8 +77,9 @@ func lexAt(sql string, line int) []Statement {
 	return stmts
 }
 
-// stripControl removes PL/pgSQL control keywords in front of a statement.
-func stripControl(t []Token) []Token {
+// stripControl removes PL/pgSQL control keywords in front of a statement. The
+// query a FOR loop runs over (FOR r IN DELETE ... RETURNING * LOOP) goes to loop.
+func stripControl(t []Token, loop func([]Token)) []Token {
 	for len(t) > 0 {
 		end := ""
 		switch {
@@ -98,6 +101,11 @@ func stripControl(t []Token) []Token {
 		if i < 0 {
 			return nil
 		}
+		if isWord(t[0], "FOR") {
+			if in := findTopLevelWord(t[:i+1], 1, "IN"); in >= 0 {
+				loop(t[in+1 : i+1])
+			}
+		}
 		t = t[i+2:]
 	}
 	return t
@@ -106,6 +114,11 @@ func stripControl(t []Token) []Token {
 // executeLiteral returns the literal a PL/pgSQL EXECUTE starts with, and
 // whether that literal is the whole command text.
 func executeLiteral(t []Token) (lit *Token, whole bool) {
+	if len(t) > 1 && t[1].Kind == TokLParen {
+		// EXECUTE ('...') [INTO ...] [USING ...]
+		end := skipBalancedParens(t, 1)
+		t = append(append([]Token{t[0]}, stripOuterParens(t[1:end])...), t[end:]...)
+	}
 	switch {
 	case len(t) > 1 && t[1].Kind == TokString:
 		return &t[1], len(t) == 2 || isWord(t[2], "USING") || isWord(t[2], "INTO")
@@ -116,11 +129,18 @@ func executeLiteral(t []Token) (lit *Token, whole bool) {
 }
 
 // applyDoStatement follows lock_timeout changes made inside a DO block. BEGIN
-// and END there are block delimiters, not transaction control.
-func (s *SessionState) applyDoStatement(t []Token) {
+// and END there are block delimiters, but COMMIT and ROLLBACK end the
+// transaction and start a new one, whose settings start keeps.
+func (s *SessionState) applyDoStatement(t []Token, start *lockTimeoutState) {
 	switch t[0].Upper {
 	case "SET", "RESET", "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE":
 		s.ApplyTokens(t)
+	case "COMMIT", "ROLLBACK":
+		if t[0].Upper == "ROLLBACK" {
+			s.restoreLockTimeout(*start)
+		}
+		s.ResetLocal()
+		*start = s.captureLockTimeout()
 	case "PERFORM":
 		s.applySetConfig(t)
 	}
@@ -130,10 +150,11 @@ func (s *SessionState) applyDoStatement(t []Token) {
 // that point of the block.
 func (g *Gatekeeper) inspectDo(stmt Statement, session *SessionState) []Hazard {
 	var hazards []Hazard
+	start := session.captureLockTimeout()
 	for _, st := range doStatements(stmt.Tokens, 0) {
 		st.Index = stmt.Index
 		before := *session
-		session.applyDoStatement(st.Tokens)
+		session.applyDoStatement(st.Tokens, &start)
 		g.checkTimeoutChange(&before, session, st, &hazards)
 		g.inspectExecuted(st.Tokens, st, session, &hazards)
 	}

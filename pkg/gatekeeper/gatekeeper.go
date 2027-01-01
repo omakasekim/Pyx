@@ -443,7 +443,9 @@ func (g *Gatekeeper) inspectExecuted(tokens []Token, stmt Statement, session *Se
 	}
 
 	// Unwrap leading WITH [RECURSIVE] CTEs while also inspecting writable CTE bodies.
-	if mainTokens[0].Kind == TokWord && mainTokens[0].Upper == "WITH" {
+	// A parenthesized query runs like a bare one, its writable CTEs included.
+	mainTokens = stripOuterParens(mainTokens)
+	if len(mainTokens) > 0 && isWord(mainTokens[0], "WITH") {
 		rest, cteBodies := splitLeadingCTEs(mainTokens)
 		for _, body := range cteBodies {
 			g.inspectCTEBody(body, stmt, hazards, 0)
@@ -454,7 +456,7 @@ func (g *Gatekeeper) inspectExecuted(tokens []Token, stmt Statement, session *Se
 		mainTokens = rest
 	}
 
-	if mainTokens[0].Kind != TokWord {
+	if len(mainTokens) == 0 || mainTokens[0].Kind != TokWord {
 		return
 	}
 
@@ -472,6 +474,7 @@ func (g *Gatekeeper) inspectExecuted(tokens []Token, stmt Statement, session *Se
 	case "REINDEX":
 		g.inspectReindex(mainTokens, stmt, session, hazards)
 	case "CREATE":
+		g.inspectCTEBody(createTableQuery(mainTokens), stmt, hazards, 0)
 		g.inspectCreate(mainTokens, stmt, hazards)
 	case "VACUUM":
 		g.inspectVacuum(mainTokens, stmt, hazards)
@@ -575,11 +578,7 @@ func (g *Gatekeeper) inspectAlter(tokens []Token, stmt Statement, session *Sessi
 	if i+1 < len(tokens) && isWord(tokens[i], "IF") && isWord(tokens[i+1], "EXISTS") {
 		i += 2
 	}
-	// Optional ONLY
-	if i < len(tokens) && isWord(tokens[i], "ONLY") {
-		i++
-	}
-	tbl, nextIdx := parseTableName(tokens, i)
+	tbl, nextIdx := parseRelation(tokens, i)
 	if g.isTableAllowlisted(tbl) {
 		return
 	}
@@ -747,7 +746,7 @@ func findVolatileCall(tokens []Token) string {
 			}
 			continue
 		}
-		if tokens[i].Kind == TokWord && i+1 < len(tokens) && tokens[i+1].Kind == TokLParen {
+		if (tokens[i].Kind == TokWord || tokens[i].Kind == TokIdent) && i+1 < len(tokens) && tokens[i+1].Kind == TokLParen {
 			if _, ok := volatileFunctions[tokens[i].Upper]; ok {
 				return strings.ToLower(tokens[i].Raw)
 			}
@@ -817,9 +816,6 @@ func (g *Gatekeeper) inspectTruncate(tokens []Token, stmt Statement, session *Se
 	if i < len(tokens) && isWord(tokens[i], "TABLE") {
 		i++
 	}
-	if i < len(tokens) && isWord(tokens[i], "ONLY") {
-		i++
-	}
 	tables := parseTableList(tokens, i, map[string]bool{
 		"RESTART": true, "CONTINUE": true, "IDENTITY": true, "CASCADE": true, "RESTRICT": true,
 	})
@@ -840,9 +836,6 @@ func (g *Gatekeeper) inspectLockTable(tokens []Token, stmt Statement, session *S
 	}
 	i := 1
 	if i < len(tokens) && isWord(tokens[i], "TABLE") {
-		i++
-	}
-	if i < len(tokens) && isWord(tokens[i], "ONLY") {
 		i++
 	}
 	tables := parseTableList(tokens, i, map[string]bool{"IN": true, "NOWAIT": true})
@@ -971,6 +964,7 @@ func (g *Gatekeeper) inspectCTEBody(body []Token, stmt Statement, out *[]Hazard,
 	if depth > 32 {
 		return
 	}
+	body = stripOuterParens(body)
 	if len(body) > 0 && isWord(body[0], "WITH") {
 		rest, inner := splitLeadingCTEs(body)
 		for _, b := range inner {
@@ -993,12 +987,8 @@ func (g *Gatekeeper) inspectMutation(tokens []Token, stmt Statement, out *[]Haza
 	switch tokens[0].Upper {
 	case "UPDATE":
 		op = "UPDATE"
-		i := 1
-		if i < len(tokens) && isWord(tokens[i], "ONLY") {
-			i++
-		}
 		var next int
-		table, next = parseTableName(tokens, i)
+		table, next = parseRelation(tokens, 1)
 		if table == "" {
 			return
 		}
@@ -1018,12 +1008,8 @@ func (g *Gatekeeper) inspectMutation(tokens []Token, stmt Statement, out *[]Haza
 		if !isWord(tokens[1], "FROM") {
 			return
 		}
-		i := 2
-		if i < len(tokens) && isWord(tokens[i], "ONLY") {
-			i++
-		}
 		var next int
-		table, next = parseTableName(tokens, i)
+		table, next = parseRelation(tokens, 2)
 		if table == "" {
 			return
 		}
@@ -1070,65 +1056,181 @@ func (g *Gatekeeper) inspectMutation(tokens []Token, stmt Statement, out *[]Haza
 	}
 }
 
-// isTautology evaluates whether a WHERE predicate token slice is unconditionally true
-// (e.g. TRUE, NOT FALSE, 1=1, 'a'='a', id=1 OR 1=1) while preserving dynamic query
-// builder patterns such as WHERE 1=1 AND user_id = $1.
+// truth is the set of values a predicate may take; a predicate Pyx cannot
+// evaluate may take all three.
+type truth uint8
+
+const (
+	mayTrue truth = 1 << iota
+	mayFalse
+	mayNull
+	unknownTruth = mayTrue | mayFalse | mayNull
+)
+
+func truthOf(b bool) truth {
+	if b {
+		return mayTrue
+	}
+	return mayFalse
+}
+
+func (t truth) not() truth {
+	out := t & mayNull
+	if t&mayTrue != 0 {
+		out |= mayFalse
+	}
+	if t&mayFalse != 0 {
+		out |= mayTrue
+	}
+	return out
+}
+
+// and follows SQL's three-valued AND for every pair of possible values.
+func (t truth) and(o truth) truth {
+	out := (t | o) & mayFalse
+	if t&mayTrue != 0 {
+		out |= o
+	}
+	if o&mayTrue != 0 {
+		out |= t
+	}
+	if t&mayNull != 0 && o&mayNull != 0 {
+		out |= mayNull
+	}
+	return out
+}
+
+func (t truth) or(o truth) truth {
+	return t.not().and(o.not()).not()
+}
+
+// isTautology reports whether a WHERE predicate is true for every row (TRUE,
+// NOT FALSE, 1=1, 'a'='a', id=1 OR 1=1), while query-builder patterns such as
+// WHERE 1=1 AND user_id = $1 are not.
 func isTautology(tokens []Token) bool {
+	return evalPredicate(tokens, 0) == mayTrue
+}
+
+// maxPredicateDepth bounds the work on hostile nesting; redundant parentheses
+// do not count.
+const maxPredicateDepth = 64
+
+func evalPredicate(tokens []Token, depth int) truth {
 	tokens = stripOuterParens(tokens)
-	if len(tokens) == 0 {
-		return false
+	if len(tokens) == 0 || depth > maxPredicateDepth {
+		return unknownTruth
 	}
-
-	// Split by top-level OR: if ANY OR-branch is unconditionally true, the predicate is a tautology.
-	orBranches := splitTopLevelKeyword(tokens, "OR")
-	if len(orBranches) > 1 {
-		for _, b := range orBranches {
-			if isTautology(b) {
-				return true
+	if or := splitTopLevelKeyword(tokens, "OR"); len(or) > 1 {
+		out := mayFalse
+		for _, b := range or {
+			out = out.or(evalPredicate(b, depth+1))
+		}
+		return out
+	}
+	if and := splitTopLevelKeyword(tokens, "AND"); len(and) > 1 {
+		out := mayTrue
+		for i := 0; i < len(and); i++ {
+			if hasTopLevelWord(and[i], "BETWEEN") {
+				i++ // this AND belongs to BETWEEN
+				out = out.and(unknownTruth)
+				continue
 			}
+			out = out.and(evalPredicate(and[i], depth+1))
 		}
-		return false
+		return out
+	}
+	not := false
+	for len(tokens) > 1 && isWord(tokens[0], "NOT") {
+		not = !not
+		tokens = tokens[1:]
+	}
+	out := evalAtom(tokens, depth)
+	if not {
+		out = out.not()
+	}
+	return out
+}
+
+// evalAtom evaluates a predicate without top-level AND, OR or leading NOT.
+func evalAtom(tokens []Token, depth int) truth {
+	n := len(tokens)
+	if n == 1 {
+		switch {
+		case isWord(tokens[0], "TRUE"):
+			return mayTrue
+		case isWord(tokens[0], "FALSE"):
+			return mayFalse
+		case isWord(tokens[0], "NULL"):
+			return mayNull
+		}
+		return unknownTruth
+	}
+	if tokens[0].Kind == TokLParen && skipBalancedParens(tokens, 0) == n {
+		return evalPredicate(tokens, depth+1)
 	}
 
-	// Split by top-level AND: only unconditionally true if ALL AND-branches are tautologies.
-	andBranches := splitTopLevelKeyword(tokens, "AND")
-	if len(andBranches) > 1 {
-		for _, b := range andBranches {
-			if !isTautology(b) {
-				return false
+	// <expr> IS [NOT] { TRUE | FALSE | NULL | UNKNOWN }
+	is := findTopLevelWord(tokens, 0, "IS")
+	if is > 0 && (is == n-2 || is == n-3 && isWord(tokens[is+1], "NOT")) {
+		var want truth
+		switch tokens[n-1].Upper {
+		case "TRUE":
+			want = mayTrue
+		case "FALSE":
+			want = mayFalse
+		case "NULL", "UNKNOWN":
+			want = mayNull
+		default:
+			return unknownTruth
+		}
+		val := evalPredicate(tokens[:is], depth+1)
+		if inner := stripOuterParens(tokens[:is]); len(inner) == 1 && want == mayNull &&
+			(inner[0].Kind == TokNumber || inner[0].Kind == TokString) {
+			val = mayTrue // some value, never NULL
+		}
+		out := unknownTruth
+		if val&want == 0 {
+			out = mayFalse
+		} else if val == want {
+			out = mayTrue
+		}
+		if is == n-3 {
+			out = out.not()
+		}
+		return out
+	}
+
+	// <literal> <operator> <literal>
+	parens := 0
+	for i, tok := range tokens {
+		switch tok.Kind {
+		case TokLParen:
+			parens++
+		case TokRParen:
+			parens--
+		case TokOp:
+			if parens != 0 {
+				continue
 			}
-		}
-		return true
-	}
-
-	// Single atomic expression
-	if len(tokens) == 1 {
-		return isWord(tokens[0], "TRUE")
-	}
-	if len(tokens) == 2 && isWord(tokens[0], "NOT") && isWord(tokens[1], "FALSE") {
-		return true
-	}
-	if len(tokens) == 3 {
-		// NULL IS NULL
-		if isWord(tokens[0], "NULL") && isWord(tokens[1], "IS") && isWord(tokens[2], "NULL") {
-			return true
-		}
-		if tokens[1].Kind == TokOp {
-			return evalConstComparison(tokens[0], tokens[1].Raw, tokens[2])
+			switch tok.Raw {
+			case "=", "<>", "!=", "<", "<=", ">", ">=":
+			default:
+				return unknownTruth
+			}
+			lhs, rhs := stripOuterParens(tokens[:i]), stripOuterParens(tokens[i+1:])
+			if len(lhs) == 1 && len(rhs) == 1 && constComparable(lhs[0], rhs[0]) {
+				return truthOf(evalConstComparison(lhs[0], tok.Raw, rhs[0]))
+			}
+			return unknownTruth
 		}
 	}
-	// <literal> IS NOT NULL
-	if len(tokens) == 4 && isWord(tokens[1], "IS") && isWord(tokens[2], "NOT") && isWord(tokens[3], "NULL") {
-		if tokens[0].Kind == TokNumber || tokens[0].Kind == TokString || isWord(tokens[0], "TRUE") || isWord(tokens[0], "FALSE") {
-			return true
-		}
-	}
-	return false
+	return unknownTruth
 }
 
 func evalConstComparison(lhs Token, op string, rhs Token) bool {
-	// Numeric comparison
-	if lhs.Kind == TokNumber && rhs.Kind == TokNumber {
+	// Numeric comparison, also of a number with a quoted one
+	if (lhs.Kind == TokNumber && (rhs.Kind == TokNumber || rhs.Kind == TokString)) ||
+		(lhs.Kind == TokString && rhs.Kind == TokNumber) {
 		a, err1 := strconv.ParseFloat(lhs.Raw, 64)
 		b, err2 := strconv.ParseFloat(rhs.Raw, 64)
 		if err1 != nil || err2 != nil {
@@ -1312,7 +1414,17 @@ func splitLeadingCTEs(tokens []Token) (rest []Token, bodies [][]Token) {
 			bodies = append(bodies, tokens[i+1:end-1])
 		}
 		i = end
-		// Optional SEARCH / CYCLE clauses ignored until comma or main keyword
+		// SEARCH ... SET column and CYCLE ... USING column belong to the CTE.
+		if i < len(tokens) && isWord(tokens[i], "SEARCH") {
+			if set := findTopLevelWord(tokens, i, "SET"); set >= 0 {
+				i = min(set+2, len(tokens))
+			}
+		}
+		if i < len(tokens) && isWord(tokens[i], "CYCLE") {
+			if using := findTopLevelWord(tokens, i, "USING"); using >= 0 {
+				i = min(using+2, len(tokens))
+			}
+		}
 		if i < len(tokens) && tokens[i].Kind == TokComma {
 			i++
 			continue
@@ -1354,6 +1466,39 @@ func parseTableName(tokens []Token, start int) (string, int) {
 	return strings.Join(parts, "."), i
 }
 
+// parseRelation reads the table a statement names: [ONLY] name, name * and
+// ONLY (name) are the forms PostgreSQL accepts.
+func parseRelation(tokens []Token, i int) (string, int) {
+	if i < len(tokens) && isWord(tokens[i], "ONLY") {
+		i++
+		if i < len(tokens) && tokens[i].Kind == TokLParen {
+			name, _ := parseTableName(tokens, i+1)
+			return name, skipBalancedParens(tokens, i)
+		}
+	}
+	name, next := parseTableName(tokens, i)
+	if name != "" && next < len(tokens) && tokens[next].Kind == TokOp && tokens[next].Raw == "*" {
+		next++ // "name *" includes descendant tables
+	}
+	return name, next
+}
+
+// createTableQuery returns the query of CREATE TABLE ... AS, or nil.
+func createTableQuery(tokens []Token) []Token {
+	for i := 1; i < len(tokens) && tokens[i].Kind == TokWord; i++ {
+		switch tokens[i].Upper {
+		case "GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED":
+			continue
+		case "TABLE":
+			if as := findTopLevelWord(tokens, i+1, "AS"); as >= 0 {
+				return tokens[as+1:]
+			}
+		}
+		break
+	}
+	return nil
+}
+
 func parseTableList(tokens []Token, start int, stopWords map[string]bool) []string {
 	var tables []string
 	i := start
@@ -1361,18 +1506,13 @@ func parseTableList(tokens []Token, start int, stopWords map[string]bool) []stri
 		if tokens[i].Kind == TokWord && stopWords[tokens[i].Upper] {
 			break
 		}
-		if isWord(tokens[i], "ONLY") {
-			i++
-		}
-		tbl, next := parseTableName(tokens, i)
+		tbl, next := parseRelation(tokens, i)
+		// An entry Pyx cannot read stays in the list as "", which no allowlist covers.
+		tables = append(tables, tbl)
 		if tbl == "" {
 			break
 		}
-		tables = append(tables, tbl)
 		i = next
-		if i < len(tokens) && tokens[i].Kind == TokOp && tokens[i].Raw == "*" {
-			i++ // "name *" includes descendant tables
-		}
 		if i < len(tokens) && tokens[i].Kind == TokComma {
 			i++
 			continue
@@ -1405,19 +1545,24 @@ func hasTopLevelWord(tokens []Token, upper string) bool {
 	return findTopLevelWord(tokens, 0, upper) >= 0
 }
 
+// optionEnabled reports whether a parenthesized option list turns optUpper on.
+// As in PostgreSQL, the last mention counts and the name may be quoted.
 func optionEnabled(optTokens []Token, optUpper string) bool {
+	enabled := false
 	for i := 0; i < len(optTokens); i++ {
-		if isWord(optTokens[i], optUpper) {
-			if i+1 < len(optTokens) && optTokens[i+1].Kind != TokComma {
-				val := strings.ToUpper(optTokens[i+1].Raw)
-				if val == "FALSE" || val == "OFF" || val == "0" {
-					return false
-				}
+		if !isName(optTokens[i], optUpper) {
+			continue
+		}
+		enabled = true
+		if i+1 < len(optTokens) && optTokens[i+1].Kind != TokComma {
+			i++
+			switch strings.ToUpper(optTokens[i].Raw) {
+			case "FALSE", "OFF", "0":
+				enabled = false
 			}
-			return true
 		}
 	}
-	return false
+	return enabled
 }
 
 func isWord(t Token, upper string) bool {
